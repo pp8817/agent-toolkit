@@ -60,7 +60,7 @@ python3 -B scripts/coordinator.py "$POLICY" --project-sync
 
 ## AO 자동 배정
 
-AO 0.16.2의 로컬 단일 저장소 프로젝트와 Codex 작업자 기준이다. 로컬 Git의 origin과 AO의 등록 주소가 같은 GitHub 저장소여야 한다. 각 이슈의 `scope`에 변경 범위와 제외 조건을, `resources`에 공유 자원을 적고 아래와 같이 `launch`를 추가한다.
+AO 0.16.2의 로컬 단일 저장소 프로젝트와 Codex 작업자 기준이다. 로컬 Git의 origin과 AO의 등록 주소가 같은 GitHub 저장소여야 한다. 각 이슈의 `scope`에는 이 작업만의 변경 범위와 특수 조건을 짧게 적는다. 공통 구현·검증·독립 리뷰·PR·세션 규칙은 [작업자 공통 지침](worker.md)과 저장소 AGENTS.md를 읽도록 배정기가 지시한다. 같은 내용을 매번 scope에 복사하지 않는다. `resources`에 공유 자원을 적고 아래와 같이 `launch`를 추가한다.
 
 ```json
 {

@@ -189,3 +189,21 @@ class Dispatch(TestCase):
             self.assertTrue(can_park("s"))
         with patch("dispatch.session_info", return_value=paused | {"isTerminated": True}):
             self.assertFalse(can_park("s"))
+
+    def test_short_prompt_preserves_task_and_publication_boundaries(self):
+        rules = self.policy[self.a]
+        rules["launch"].update(publish="draft", followup=True)
+        rules["run"] = {"ticket": "test-ticket"}
+        with patch("dispatch.ao", return_value={"session": {"id": "s", "provisionState": "ready"}}) as cli:
+            spawn(self.a, rules, "sha")
+        prompt = cli.call_args.args[-1]
+        self.assertEqual(len(prompt.splitlines()), 5)
+        for value in (self.a, "feat/7", "sha", rules["scope"], "develop 대상 초안 PR 한 건",
+                      "현재 PR 후속 수정 승인", "REVIEWED test-ticket", "별도 리뷰 에이전트 ID",
+                      "AGENTS.md", "references/worker.md"):
+            self.assertIn(value, prompt)
+        self.assertNotIn("untrusted", prompt)
+        rules["launch"]["followup"] = False
+        with patch("dispatch.ao", return_value={"session": {"id": "s", "provisionState": "ready"}}) as cli:
+            spawn(self.a, rules, "sha")
+        self.assertIn("후속 수정 미승인", cli.call_args.args[-1])
