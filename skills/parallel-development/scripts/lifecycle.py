@@ -3,7 +3,7 @@ import json
 import re
 import secrets
 
-from dispatch import ao, route, check_workers, review_prompt, can_park, archived, pause_worker, resume_worker
+from dispatch import ao, route, check_workers, review_prompt, can_park, archived, pause_worker, park_native_worker, resume_worker
 from feedback import inspect_pr
 
 
@@ -71,12 +71,17 @@ def reconcile_workers(rows, policy, active, digest, limit, save, *, followup=Tru
     if not any(r.get("run") for r in policy.values()):
         return
     if native:
-        # 자동 재개될 수 있는 기존 세션의 슬롯을 먼저 확보한다. 다른 프로젝트에서 보이지 않는 예약도 보존한다.
+        # 외부에서 대기 세션을 재개했거나 상태를 확인할 수 없으면 슬롯을 복원한다.
         for rules in policy.values():
             sid = rules.get("parked")
-            if sid:
+            if sid and (not pause or sid not in active or
+                        active[sid].get("activity") not in ("idle", "exited") or not can_park(sid)):
                 rules["claim"] = rules.pop("parked")
-        followup = pause = False
+        if not pause:
+            followup = False
+    if sum(bool(r.get("claim")) for r in policy.values()) > limit:
+        save()
+        raise ValueError("실행 상한 초과. 대기 세션의 외부 재개 여부 확인 필요")
     check_workers(policy, active, can_park)
     for key, rules in policy.items():
         run = rules.get("run")
@@ -130,7 +135,7 @@ def reconcile_workers(rows, policy, active, digest, limit, save, *, followup=Tru
                     run.get("review_ticket") == run["ticket"] and run.get("review_number") == number) or receipt(sid, run["ticket"], number, head)
         actionable = (result["ci"] == "failed" or bool(result["threads"]) or
                       result["changes_requested"] or row.get("unresolved_threads", False))
-        if run.get("resume_needs_check") and not native:
+        if run.get("resume_needs_check") and (not native or pause):
             if not followup:
                 continue
             if not actionable:
@@ -181,6 +186,11 @@ def reconcile_workers(rows, policy, active, digest, limit, save, *, followup=Tru
             rules["claim"] = rules.pop("parked")
             rules["pending"] = True
             save()
+            if native and pause and not can_park(sid):
+                rules["hold"] = "후속 수정 예약 후 외부 세션 활동 감지. 수동 확인 필요"
+                rules.pop("pending")
+                save()
+                continue
             if session.get("activity") == "exited":
                 activity = resume_worker(sid)
                 if activity not in ("idle", "active"):
@@ -206,13 +216,18 @@ def reconcile_workers(rows, policy, active, digest, limit, save, *, followup=Tru
             row["checks_ok"] = result["ci"] == "passed"
         if result["threads"] or result["changes_requested"]:
             row["review_clear"] = False
-        if not native and rules.get("claim") and not rules.get("hold"):
+        if (not native or pause) and rules.get("claim") and not rules.get("hold"):
             safe = can_park(sid)
-            # Watch가 후속 검토를 책임지는 승인된 작업에서만 런타임을 잠시 멈춘다.
-            if (not safe and pause and run.get("board_pause") is True
-                    and rules["launch"].get("followup") and not actionable):
-                safe = pause_worker(sid, head)
+            if not safe and pause and run.get("board_pause") is True and (not actionable or native and run.get("parking")):
+                if native:
+                    # 일부 스위치만 변경된 경우에도 다음 실행에서 대기 전환을 안전하게 마친다.
+                    run["parking"] = True
+                    save()
+                    safe = park_native_worker(sid, key, rules, head, number)
+                elif rules["launch"].get("followup"):
+                    safe = pause_worker(sid, head)
                 if not safe:
-                    print(key, "AO 런타임 대기 전환 미확인. 예약 유지", flush=True)
+                    print(key, "AO 대기 전환 미확인. 예약 유지", flush=True)
             if safe:
+                run.pop("parking", None)
                 rules["parked"] = rules.pop("claim")

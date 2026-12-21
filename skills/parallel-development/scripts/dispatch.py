@@ -3,6 +3,9 @@ import json
 import re
 import subprocess
 from pathlib import Path
+from urllib.error import URLError
+from urllib.parse import quote
+from urllib.request import Request, urlopen
 
 
 def ao(*args):
@@ -93,6 +96,75 @@ def pause_worker(sid, head):
     after = session_info(sid)
     return (after.get("id") == sid and after.get("isTerminated") is False
             and after.get("activity", {}).get("state") == "exited")
+
+
+def workspace_head_matches(session, key, head):
+    """Workspace 세션은 자식 저장소의 실제 Worktree와 PR HEAD를 직접 대조한다."""
+    project = ao("call", "project.get", "--input", json.dumps({"id": session["projectId"]}))["project"]
+    repo = key.split("#")[0]
+    host = "github.com"
+    allowed = {prefix + repo + suffix for prefix in (f"git@{host}:", f"https://{host}/")
+               for suffix in ("", ".git")}
+    children = [member for member in project.get("workspaceRepos", []) if member.get("repo") in allowed]
+    if project.get("kind") != "workspace" or len(children) != 1:
+        return False
+    source = Path(children[0]["sourcePath"])
+    if not source.is_absolute():
+        return False
+    def git(path, *args):
+        return subprocess.check_output(["git", "-C", str(path), *args], timeout=30, text=True).strip()
+    records = git(source, "worktree", "list", "--porcelain", "-z").split("\0\0")
+    matches = [record.split("\0")[0].removeprefix("worktree ") for record in records
+               if "branch refs/heads/" + session["branch"] in record.split("\0")]
+    if len(matches) != 1 or not Path(matches[0]).is_absolute():
+        return False
+    worktree = Path(matches[0])
+    if git(worktree, "remote", "get-url", "origin") not in allowed:
+        return False
+    return (git(worktree, "rev-parse", "HEAD") == head
+            and not git(worktree, "status", "--porcelain")
+            and git(worktree, "ls-remote", "--heads", "origin", "refs/heads/" + session["branch"])
+                == head + "\trefs/heads/" + session["branch"])
+
+
+def park_native_worker(sid, key, rules, head, number):
+    """AO의 세션 설정으로 유휴 작업의 자동 실행만 막고 Board와 런타임을 유지한다."""
+    if not supports_runtime_pause():
+        return False
+    repo, _, project, _, branch = route(key, rules)
+
+    def matches(session):
+        if (session.get("id") != sid or session.get("projectId") != project
+                or session.get("issueId") != issue_ref(key, rules) or session.get("branch") != branch
+                or session.get("isTerminated") is not False or session.get("activity", {}).get("state") != "idle"
+                or not any(pr.get("url") == f"https://github.com/{repo}/pull/{number}"
+                           and pr.get("state") in ("open", "draft") for pr in session.get("prs", []))):
+            return False
+        if rules["launch"].get("namespace"):
+            return workspace_head_matches(session, key, head)
+        return (session.get("branchState", {}).get("head") == head
+                and session.get("branchState", {}).get("unpushed") == 0)
+
+    before = session_info(sid)
+    if not matches(before):
+        return False
+    # 0.16.2 데스크톱 Inspector의 세션별 설정 엔드포인트. CLI catalog에는 노출되지 않는다.
+    endpoint = "http://127.0.0.1:3001/api/v1/sessions/" + quote(sid, safe="")
+    controls = (("autoInjectCI", "auto-inject-ci", "PATCH", "autoInjectCI"),
+                ("autoInjectReview", "auto-inject-review", "PATCH", "autoInjectReview"),
+                ("autoReviewEnabled", "auto-review", "PUT", "enabled"))
+    for flag, path, method, field in controls:
+        if before.get(flag) is not False:
+            req = Request(endpoint + "/" + path, data=json.dumps({field: False}).encode(),
+                          headers={"Content-Type": "application/json"}, method=method)
+            try:
+                with urlopen(req, timeout=15):
+                    pass
+            except (OSError, URLError):
+                # 부분 적용이나 통신 오류 뒤에는 다음 조정에서 실제 상태를 재확인한다.
+                return False
+    after = session_info(sid)
+    return matches(after) and all(after.get(flag) is False for flag, *_ in controls)
 
 
 def resume_worker(sid):

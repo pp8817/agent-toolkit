@@ -203,11 +203,17 @@ def main():
     parser.add_argument("--interval", type=int, default=120, help="자동 조정 주기(초)")
     parser.add_argument("--duration", type=int, default=8*3600, help="자동 조정 최대 실행 시간(초)")
     parser.add_argument("--dispatch", action="store_true", help="승인된 자동 배정 대상만 한 번 실행")
+    parser.add_argument("--tick", action="store_true", help="예약 또는 승인 작업이 있을 때만 조정 및 동기화 한 번 실행")
     parser.add_argument("--preflight", nargs="+", help="실행 없이 지정한 AO 프로젝트와 브랜치 검사")
     parser.add_argument("--claim", nargs="+", help="지정한 승인 이슈 중 배정 가능한 작업을 로컬 예약")
     parser.add_argument("--failed", help="실패한 예약 한 건을 해제하고 실패 누적")
     parser.add_argument("--release", help="PR 병합 뒤 아카이브 또는 PR 없는 작업 종료가 확인된 예약 해제")
     args = parser.parse_args()
+    if args.tick:
+        if any((args.sync, args.dispatch, args.watch, args.claim, args.release, args.failed,
+                args.preflight, args.project_sync is not None, args.dry_run)):
+            parser.error("--tick은 다른 실행 옵션과 함께 사용하지 않습니다.")
+        args.dispatch = args.sync = True
     if args.preflight and args.sync:
         parser.error("사전 확인은 상태 변경과 별도로 실행하세요.")
     if sum(bool(x) for x in (args.claim, args.release, args.failed, args.dispatch, args.watch, args.preflight)) > 1:
@@ -234,6 +240,9 @@ def main():
         if not policy or not all(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]*/[A-Za-z0-9_][A-Za-z0-9._-]*#[1-9][0-9]*", k) for k in policy):
             raise ValueError("이슈 키 확인 필요")
         limit = config["limit"]
+        if args.tick and not any(r.get("approval") or (r.get("run") and (r.get("claim") or r.get("parked")))
+                                 for r in policy.values()):
+            return
         rows = collect(config["repos"], policy, config.get("workspace", {}).get("namespaces"))
         if args.preflight:
             check_workers(policy, workers())
@@ -244,7 +253,8 @@ def main():
             try:
                 reconcile_workers(rows, policy, workers(), digest, config["limit"], lambda: save(path, config), followup=args.dispatch, required_ci=config.get("required_ci"),
                                   eligible=feedback_eligible(rows, policy, config["limit"]),
-                                  native=config.get("native_supervision") is True)
+                                  native=config.get("native_supervision") is True,
+                                  pause=config.get("board_pause") is True)
                 save(path, config)
                 if args.dispatch:
                     dispatch(path, config, rows)
@@ -282,11 +292,15 @@ def main():
             save(path, config)
         result = evaluate(assemble(rows, policy), limit)
         for key, outcome in result.items():
-            print(key, outcome["state"], outcome["reason"], digest(rows[key], policy[key]), rows[key]["head"], flush=True)
+            if not args.tick:
+                print(key, outcome["state"], outcome["reason"], digest(rows[key], policy[key]), rows[key]["head"], flush=True)
             if args.sync:
                 labels(key, rows[key]["labels"], outcome["state"])
         if args.sync and config.get("project") is not None:
             reconcile(config)
+        if args.tick:
+            print("실행 예약", sum(bool(r.get("claim")) for r in policy.values()),
+                  "대기 세션", sum(bool(r.get("parked")) for r in policy.values()), flush=True)
         if dispatch_error:
             raise dispatch_error
 

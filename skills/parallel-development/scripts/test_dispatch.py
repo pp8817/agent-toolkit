@@ -6,7 +6,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from coordinator import digest, main, save
-from dispatch import preflight, spawn
+from dispatch import preflight, spawn, park_native_worker, workspace_head_matches
 
 
 class Dispatch(TestCase):
@@ -247,3 +247,39 @@ class Dispatch(TestCase):
             collision = True
             with self.assertRaisesRegex(ValueError, "공통 브랜치 충돌"):
                 preflight(self.a, rules)
+
+    def test_native_slot_controls_preserve_session_and_verify(self):
+        session = dict(id="s", projectId="backend", issueId="7", branch="feat/7",
+                       activity={"state": "idle"}, isTerminated=False, autoInjectCI=True,
+                       autoInjectReview=True, autoReviewEnabled=False,
+                       branchState={"head": "sha", "unpushed": 0},
+                       prs=[{"url": "https://github.com/org/backend/pull/42", "state": "draft"}])
+        parked = session | {"autoInjectCI": False, "autoInjectReview": False}
+        with patch("dispatch.supports_runtime_pause", return_value=True), patch("dispatch.session_info", side_effect=[session, parked]), patch("dispatch.urlopen") as api:
+            self.assertTrue(park_native_worker("s", self.a, self.policy[self.a], "sha", 42))
+        self.assertEqual([req.args[0].full_url.rsplit("/", 1)[-1] for req in api.call_args_list], ["auto-inject-ci", "auto-inject-review"])
+        self.assertEqual([req.args[0].method for req in api.call_args_list], ["PATCH", "PATCH"])
+        with patch("dispatch.supports_runtime_pause", return_value=True), patch("dispatch.session_info", side_effect=[session, parked | {"activity": {"state": "active"}}]), patch("dispatch.urlopen"):
+            self.assertFalse(park_native_worker("s", self.a, self.policy[self.a], "sha", 42))
+
+    def test_workspace_slot_requires_exact_child_and_remote_head(self):
+        info = {"kind": "workspace", "workspaceRepos": [{"repo": "https://github.com/org/backend.git", "sourcePath": "/backend"}, {"repo": "https://github.com/org/infra.git", "sourcePath": "/infra"}]}
+        session = {"projectId": "unified", "branch": "feat/be-7"}
+        def git(command, **kwargs):
+            path, action = command[2:4]
+            if action == "worktree":
+                self.assertEqual(path, "/backend")
+                return "worktree /backend\0HEAD base\0branch refs/heads/develop\0\0worktree /worker/backend\0HEAD sha\0branch refs/heads/feat/be-7\0\0"
+            self.assertEqual(path, "/worker/backend")
+            return {"remote": "https://github.com/org/backend.git", "rev-parse": "sha", "status": "", "ls-remote": "sha\trefs/heads/feat/be-7"}[action]
+        with patch("dispatch.ao", return_value={"project": info}), patch("dispatch.subprocess.check_output", side_effect=git):
+            self.assertTrue(workspace_head_matches(session, self.a, "sha"))
+            self.assertFalse(workspace_head_matches(session, self.a, "wrong-head"))
+
+    def test_empty_scheduled_tick_skips_remote_reads(self):
+        for rules in self.policy.values():
+            rules.pop("approval")
+        self.write()
+        self.invoke("--tick")
+        self.collect.assert_not_called()
+        self.launch.assert_not_called()

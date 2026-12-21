@@ -14,5 +14,5 @@
 ## AO V2 통합 Workspace
 
 - 받은 이슈의 전체 저장소 이름에 대응하는 자식 저장소 디렉터리에서 작업한다. 대상 자식의 실제 브랜치와 Git HEAD를 확인한다. 루트와 다른 자식 저장소는 수정·게시하지 않는다.
-- PR은 대상 저장소에 연결하고 전체 URL을 확인한다. 작업을 완료하면 `ao report --done --note "검증 결과 및 미확인 사항" --pr-created <PR URL> --pr-reviewed <PR URL>`로 총괄에 보고한다. 실제 완료된 단계만 포함한다.
+- PR은 대상 저장소에 연결하고 전체 URL을 확인한다. 작업을 완료하면 `ao report --done --note "검증 결과 및 미확인 사항" --pr-created <PR URL> --pr-reviewed <PR URL>`로 총괄에 보고한다. 실제 완료된 단계만 포함한다. 보고 후 턴을 종료한다. 총괄이 PR 대기 전환을 확인하면 같은 세션의 설정에 따라 실행 슬롯을 반환할 수 있다. 새로운 후속 수정은 총괄의 실행 예약 후 받은 요청에 따라 처리한다.
 - 승인이나 범위 판단이 필요하면 `ao report --needs-input --note "질문 및 근거"` 또는 `ao report --stuck --note "원인과 재개 조건"`을 사용한다. CI 등으로 기다릴 때에는 `ao report --waiting --note "대기 조건"`을 사용한다. 이 보고는 권한을 추가하지 않는다.

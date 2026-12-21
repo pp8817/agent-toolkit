@@ -192,7 +192,7 @@ class LifecycleTests(TestCase):
         self.result["ci"] = "failed"
         self.rules["parked"] = self.rules.pop("claim")
         with patch("lifecycle.can_park", return_value=True), patch("lifecycle.pause_worker") as pause, patch("lifecycle.ao") as send:
-            reconcile_workers(self.rows, self.policy, self.active, digest, 4, self.save, native=True, pause=True)
+            reconcile_workers(self.rows, self.policy, self.active, digest, 4, self.save, native=True)
         self.assertEqual(self.rules["claim"], "s")
         self.assertNotIn("parked", self.rules)
         pause.assert_not_called()
@@ -211,3 +211,49 @@ class LifecycleTests(TestCase):
         reconcile_workers(self.rows, self.policy, {}, digest, 4, self.save, native=True)
         self.assertEqual(self.rules["claim"], "s")
         self.assertNotIn("parked", self.rules)
+
+    def test_native_board_slot_released_without_exiting_agent(self):
+        with patch("lifecycle.can_park", return_value=False), patch("lifecycle.park_native_worker", return_value=True) as park, patch("lifecycle.pause_worker") as exit_agent:
+            reconcile_workers(self.rows, self.policy, self.active, digest, 4, self.save, native=True, pause=True)
+        park.assert_called_once_with("s", KEY, self.rules, HEAD, 42)
+        exit_agent.assert_not_called()
+        self.assertEqual(self.rules["parked"], "s")
+        self.assertFalse(assemble(self.rows, self.policy)[KEY]["occupied"])
+        self.assertEqual(assemble(self.rows, self.policy)[KEY]["conflicts"], ["schema"])
+
+    def test_native_parked_feedback_reserves_slot_before_send(self):
+        self.rules["parked"] = self.rules.pop("claim")
+        self.result["ci"] = "failed"
+        def send(*args):
+            self.assertEqual(self.rules["claim"], "s")
+            self.assertTrue(self.rules["pending"])
+        with patch("lifecycle.can_park", return_value=True), patch("lifecycle.ao", side_effect=send) as cli:
+            reconcile_workers(self.rows, self.policy, self.active, digest, 4, self.save, native=True, pause=True)
+        cli.assert_called_once()
+        self.assertNotIn("parked", self.rules)
+
+    def test_native_parked_feedback_waits_for_available_slot(self):
+        self.rules["parked"] = self.rules.pop("claim")
+        self.result["ci"] = "failed"
+        with patch("lifecycle.can_park", return_value=True), patch("lifecycle.ao") as send:
+            reconcile_workers(self.rows, self.policy, self.active, digest, 0, self.save, native=True, pause=True)
+        send.assert_not_called()
+        self.assertEqual(self.rules["parked"], "s")
+
+    def test_native_board_external_activity_restores_reservation(self):
+        self.rules["parked"] = self.rules.pop("claim")
+        self.active["s"]["activity"] = "active"
+        reconcile_workers(self.rows, self.policy, self.active, digest, 4, self.save, native=True, pause=True)
+        self.assertEqual(self.rules["claim"], "s")
+        self.assertNotIn("parked", self.rules)
+
+    def test_partial_native_parking_completes_even_if_feedback_arrived(self):
+        with patch("lifecycle.can_park", return_value=False), patch("lifecycle.park_native_worker", side_effect=[False, True]) as park:
+            reconcile_workers(self.rows, self.policy, self.active, digest, 4, self.save, native=True, pause=True)
+            self.assertTrue(self.rules["run"]["parking"])
+            self.assertEqual(self.rules["claim"], "s")
+            self.result["ci"] = "failed"
+            reconcile_workers(self.rows, self.policy, self.active, digest, 4, self.save, native=True, pause=True)
+        self.assertEqual(park.call_count, 2)
+        self.assertEqual(self.rules["parked"], "s")
+        self.assertNotIn("parking", self.rules["run"])
