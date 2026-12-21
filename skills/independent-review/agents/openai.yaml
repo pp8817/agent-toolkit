@@ -1,0 +1,4 @@
+interface:
+  display_name: "independent-review"
+  short_description: "PR 전 작업 변경을 독립 검토하고 그래프·성능·DB·보안 리뷰를 조절"
+  default_prompt: "$independent-review로 지금 작업한 내용을 PR 올리기 전에 독립 리뷰해줘."

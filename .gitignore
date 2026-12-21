@@ -1,0 +1,10 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+.env*
+*.key
+*.pem
+*.p8
+.venv/
+.cache/
+*.log

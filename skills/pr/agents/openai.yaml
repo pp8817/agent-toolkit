@@ -1,0 +1,4 @@
+interface:
+  display_name: "pr"
+  short_description: "저장소 규칙에 맞춰 검증하고 캡처·도식을 포함한 PR을 작성"
+  default_prompt: "$pr로 현재 변경을 검증하고 이해를 돕는 이미지와 함께 PR을 만들어줘."
