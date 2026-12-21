@@ -1,0 +1,57 @@
+# 상태 라벨이 권한을 만들지 않고 재시도와 동시 배정이 제한되는지 검사한다.
+from unittest import TestCase
+from unittest.mock import patch
+from coordinator import assemble, digest, labels, reserve
+from engine import evaluate
+
+
+class Reservation(TestCase):
+    def setUp(self):
+        self.row = dict(body="task", requires=[], closed=False, pr="none", head="", hold=False, checks_ok=False)
+        self.rows = {"a": self.row, "b": self.row.copy(), "c": self.row.copy()}
+        self.policy = {k: dict(approval=digest(r, dict(scope="implementation", resources=[k])), scope="implementation", resources=[k])
+                       for k, r in self.rows.items()}
+
+    def test_prepared(self):
+        self.policy["a"]["prepared"] = True
+        result = evaluate(assemble(self.rows, self.policy))
+        self.assertEqual(result["a"]["state"], "working")
+        self.assertTrue(result["c"]["dispatch"])
+
+    def test_single_claim(self):
+        self.assertEqual(reserve(self.rows, self.policy, ["a", "b", "c"], 2, "reserved"), ["a", "b"])
+        self.assertEqual(reserve(self.rows, self.policy, ["a", "c"], 2, "reserved"), [])
+
+    def test_priority_and_lock(self):
+        for key in ("a", "b"):
+            self.policy[key]["resources"] = ["schema"]
+            self.policy[key]["approval"] = digest(self.rows[key], self.policy[key])
+        self.assertEqual(reserve(self.rows, self.policy, ["b", "b", "a"], 2, "reserved"), ["b"])
+
+    def test_scope_drift(self):
+        self.row.update(body="changed", labels=["agent:ready"])
+        self.policy["b"]["resources"] = []
+        self.policy["c"]["failures"] = 2
+        self.assertFalse(reserve(self.rows, self.policy, list(self.rows), 2, "reserved"))
+
+    def test_review_and_evidence(self):
+        self.row.update(pr="open", head="HEAD", checks_ok=True)
+        self.policy["a"].update(reviewed="previous", verified="HEAD", evidence="health")
+        self.assertEqual(evaluate(assemble(self.rows, self.policy))["a"]["state"], "review")
+        self.row.update(pr="merged", closed=True)
+        self.policy["a"]["verified"] = digest(self.row, self.policy["a"])
+        self.assertEqual(evaluate(assemble(self.rows, self.policy))["a"]["state"], "done")
+        for reason in ({"hold":"recheck"}, {"failures":2}):
+            block = self.policy | {"a":self.policy["a"] | reason}
+            self.rows["b"]["requires"] = ["a"]
+            self.assertEqual(evaluate(assemble(self.rows, block))["b"]["state"], "blocked")
+        self.row["body"] = "revised acceptance"
+        self.assertEqual(evaluate(assemble(self.rows, self.policy))["a"]["state"], "blocked")
+
+    def test_keep_unrelated_labels(self):
+        with patch("coordinator.subprocess.run") as run, patch("coordinator.subprocess.check_output",
+                return_value='[{"name":"agent:review"},{"name":"chore"}]'):
+            with patch("coordinator.time.sleep"):
+                labels("org/repo#7", ["chore", "agent:ready"], "review")
+            self.assertEqual(run.call_count, 2)
+            self.assertNotIn("chore", str(run.call_args_list))

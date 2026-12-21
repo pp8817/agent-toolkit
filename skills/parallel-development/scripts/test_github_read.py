@@ -1,0 +1,69 @@
+# GitHub 가짜 응답으로 저장소 경계와 미완료 검사의 오탐을 검증한다.
+from unittest import TestCase, main
+from unittest.mock import patch
+from github_read import collect
+
+
+class GitHubRead(TestCase):
+    def setUp(self):
+        self.issue = dict(number=1, title="test", body="- 선행 작업 — org/iac#2", state="open",
+                          issue_dependencies_summary={"total_blocked_by": 1, "blocked_by": 0}, labels=[{"name": "test"}])
+        self.pr = dict(state="OPEN", reviewDecision=None, reviewThreads={"totalCount":0,"nodes":[]}, isDraft=False, headRefName="feat/1", headRefOid="abc",
+                       baseRefName="develop", headRepository={"nameWithOwner": "org/be"},
+                       closingIssuesReferences={"totalCount": 0, "nodes": []},
+                       commits={"nodes": [{"commit": {"oid": "abc", "statusCheckRollup": {"state": "SUCCESS"}}}]})
+        self.prs = [self.pr]
+
+    def api(self, *args):
+        if args[0] == "graphql":
+            self.assertEqual(args[2].count("{"), args[2].count("}"))
+            return {"data": {"repository": {
+                "defaultBranchRef": {"name": "develop"},
+                "i1": {"parent": {"repository": {"nameWithOwner": "org/be"}, "number": 5},
+                       "subIssues": {"totalCount": 0}},
+                "pullRequests": {"nodes": self.prs, "pageInfo": {"hasNextPage": False}}}}}
+        if "/blocked_by" in args[-1]:
+            return [[{"repository_url": "https://api.github.com/repos/org/iac", "number": 2}]]
+        return [[], [self.issue]]
+
+    def read(self):
+        with patch("github_read._api", side_effect=self.api):
+            return collect(["org/be"], {"org/be#1"})["org/be#1"]
+
+    def test_complete(self):
+        row = self.read()
+        self.assertEqual(row["requires"], ["org/iac#2"])
+        self.assertEqual(row["parent"], "org/be#5")
+        self.assertTrue(row["checks_ok"])
+        self.assertFalse(row["hold"])
+
+    def test_missing_dependency_and_duplicate(self):
+        self.issue["issue_dependencies_summary"]["total_blocked_by"] = 0
+        self.assertTrue(self.read()["hold"])
+        self.issue["body"] = ""
+        self.prs.append(self.pr)
+        self.assertTrue(self.read()["hold"])
+
+    def test_review_blocked_on_same_head(self):
+        self.assertTrue(self.read()["review_clear"])
+        self.pr["reviewDecision"] = "CHANGES_REQUESTED"
+        self.assertFalse(self.read()["review_clear"])
+        self.pr.update(reviewDecision=None, reviewThreads={"totalCount": 1, "nodes":[{"isResolved":False}]})
+        self.assertFalse(self.read()["review_clear"])
+
+    def test_incomplete(self):
+        self.pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"] = None
+        self.assertFalse(self.read()["checks_ok"])
+        self.pr["commits"]["nodes"][0]["commit"]["oid"] = "old"
+        self.assertTrue(self.read()["hold"])
+
+    def test_linked_and_fork(self):
+        self.pr["headRepository"] = {"nameWithOwner": "fork/be"}
+        self.assertEqual(self.read()["pr"], "none")
+        self.pr["closingIssuesReferences"] = {
+            "nodes": [{"repository": {"nameWithOwner": "org/be"}, "number": 1}], "totalCount": 1}
+        self.assertTrue(self.read()["hold"])
+
+
+if __name__ == "__main__":
+    main()
