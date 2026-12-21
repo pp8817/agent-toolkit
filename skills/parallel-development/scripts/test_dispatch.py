@@ -166,3 +166,26 @@ class Dispatch(TestCase):
                 self.invoke(*args)
         self.launch.assert_not_called()
         self.assertEqual(self.read(), self.policy)
+
+    def test_open_pr_cannot_release_even_if_worker_missing(self):
+        self.policy[self.a]["claim"] = "s"
+        self.rows[self.a]["pr"] = "draft"
+        self.write()
+        for flag in ("--release", "--failed"):
+            with self.assertRaisesRegex(ValueError, "열린 PR"):
+                self.invoke(flag, self.a)
+        self.assertEqual(self.read()[self.a]["claim"], "s")
+
+    def test_worker_pause_keeps_session(self):
+        from dispatch import pause_worker, can_park
+        initial = dict(id="s", isTerminated=False, activity={"state": "idle"},
+                       branchState={"head": "sha", "unpushed": 0},
+                       autoInjectReview=True, autoInjectCI=True, autoReviewEnabled=False)
+        paused = initial | {"activity": {"state": "exited"}}
+        with patch("dispatch.session_info", side_effect=[initial, paused]), patch("dispatch.supports_runtime_pause", return_value=True), patch("dispatch.ao") as ao:
+            self.assertTrue(pause_worker("s", "sha"))
+        ao.assert_called_once_with("session", "exit-agent", "s")
+        with patch("dispatch.session_info", return_value=paused), patch("dispatch.supports_runtime_pause", return_value=True):
+            self.assertTrue(can_park("s"))
+        with patch("dispatch.session_info", return_value=paused | {"isTerminated": True}):
+            self.assertFalse(can_park("s"))

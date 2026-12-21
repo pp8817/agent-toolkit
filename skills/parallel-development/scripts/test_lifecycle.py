@@ -19,7 +19,7 @@ class LifecycleTests(TestCase):
                           launch=dict(project="backend", base="develop", type="feat",
                                       publish="draft", followup=True))
         self.rules["run"] = dict(approval=digest(self.row | {"head": ""}, self.rules),
-                                  session="s", ticket="ticket")
+                                  session="s", ticket="ticket", board_pause=True)
         self.policy = {KEY: self.rules}
         self.rows = {KEY: self.row}
         self.active = {"s": dict(projectId="backend", issueId="7", branch="feat/7",
@@ -93,3 +93,71 @@ class LifecycleTests(TestCase):
         self.rules["hold"] = "manual"
         with patch("lifecycle.can_park", return_value=False), self.assertRaises(ValueError):
             self.run_cycle()
+
+    def test_open_pr_missing_session_keeps_reservation(self):
+        self.active.clear()
+        self.run_cycle()
+        self.assertEqual(self.rules["claim"], "s")
+        self.assertIn("hold", self.rules)
+        self.assertTrue(assemble(self.rows, self.policy)[KEY]["occupied"])
+
+    def test_merged_releases_only_verified_archive(self):
+        self.row["pr"] = "merged"
+        self.active.clear()
+        with patch("lifecycle.archived", return_value=False):
+            self.run_cycle()
+        self.assertEqual(self.rules["claim"], "s")
+        with patch("lifecycle.archived", return_value=True) as archive:
+            self.run_cycle()
+        archive.assert_called_once_with(KEY, self.rules, "s", 42)
+        self.assertNotIn("claim", self.rules)
+
+    def test_merged_live_session_remains_registered(self):
+        self.row["pr"] = "merged"
+        with patch("lifecycle.archived") as archive:
+            self.run_cycle()
+        archive.assert_not_called()
+        self.assertEqual(self.rules["claim"], "s")
+
+    def test_watcher_parks_native_worker_without_archiving(self):
+        with patch("lifecycle.can_park", return_value=False), patch("lifecycle.pause_worker", return_value=True) as pause:
+            reconcile_workers(self.rows, self.policy, self.active, digest, 4, self.save, pause=True)
+        pause.assert_called_once_with("s", HEAD)
+        self.assertEqual(self.rules["parked"], "s")
+        self.assertNotIn("claim", self.rules)
+
+    def test_watcher_preserves_native_worker_during_feedback(self):
+        self.result["ci"] = "failed"
+        with patch("lifecycle.can_park", return_value=False), patch("lifecycle.pause_worker") as pause:
+            reconcile_workers(self.rows, self.policy, self.active, digest, 4, self.save, pause=True)
+        pause.assert_not_called()
+        self.assertEqual(self.rules["claim"], "s")
+
+    def test_exited_worker_reserved_before_resume(self):
+        self.rules["parked"] = self.rules.pop("claim")
+        self.active["s"]["activity"] = "exited"
+        self.result["ci"] = "failed"
+
+        def resume(sid):
+            self.assertEqual(sid, "s")
+            self.assertEqual(self.rules["claim"], "s")
+            self.assertTrue(self.rules["pending"])
+            return "idle"
+
+        with patch("lifecycle.can_park", return_value=True), patch("lifecycle.resume_worker", side_effect=resume), patch("lifecycle.ao") as send:
+            self.run_cycle()
+            send.assert_not_called()
+            self.assertEqual(self.rules["claim"], "s")
+            self.assertTrue(self.rules["run"]["resume_needs_check"])
+            self.active["s"]["activity"] = "idle"
+            self.run_cycle()
+            send.assert_called_once()
+        self.assertNotIn("parked", self.rules)
+        self.assertNotIn("pending", self.rules)
+
+    def test_existing_runs_are_not_runtime_paused(self):
+        self.rules["run"].pop("board_pause")
+        with patch("lifecycle.can_park", return_value=False), patch("lifecycle.pause_worker") as pause:
+            reconcile_workers(self.rows, self.policy, self.active, digest, 4, self.save, pause=True)
+        pause.assert_not_called()
+        self.assertEqual(self.rules["claim"], "s")

@@ -12,7 +12,7 @@ import tempfile
 import time
 from urllib.parse import quote
 
-from dispatch import check_workers, preflight, spawn, workers
+from dispatch import archived, check_workers, preflight, spawn, workers
 from engine import evaluate
 from github_read import collect
 from lifecycle import reconcile_workers
@@ -110,7 +110,8 @@ def dispatch(path, config, rows):
         rules["pending"] = True
         approval = rules.pop("approval")
         if rules["launch"]["publish"] == "draft":
-            rules["run"] = {"approval": approval, "ticket": secrets.token_hex(16)}
+            rules["run"] = {"approval": approval, "ticket": secrets.token_hex(16),
+                            "board_pause": config.get("board_pause") is True}
         save(path, config)
         try:
             sid = spawn(key, rules, sha)
@@ -150,7 +151,8 @@ def watch(path, sync, interval, duration):
                     break
                 rows = collect(config["repos"], policy)
                 reconcile_workers(rows, policy, workers(), digest, config["limit"], lambda: save(path, config), required_ci=config.get("required_ci"),
-                                  eligible=feedback_eligible(rows, policy, config["limit"]))
+                                  eligible=feedback_eligible(rows, policy, config["limit"]),
+                                  pause=config.get("board_pause") is True)
                 save(path, config)
                 dispatch(path, config, rows)
                 if sync:
@@ -180,7 +182,7 @@ def main():
     parser.add_argument("--preflight", nargs="+", help="실행 없이 지정한 AO 프로젝트와 브랜치 검사")
     parser.add_argument("--claim", nargs="+", help="지정한 승인 이슈 중 배정 가능한 작업을 로컬 예약")
     parser.add_argument("--failed", help="실패한 예약 한 건을 해제하고 실패 누적")
-    parser.add_argument("--release", help="종료가 확인된 예약 해제")
+    parser.add_argument("--release", help="PR 병합 뒤 아카이브 또는 PR 없는 작업 종료가 확인된 예약 해제")
     args = parser.parse_args()
     if args.preflight and args.sync:
         parser.error("사전 확인은 상태 변경과 별도로 실행하세요.")
@@ -228,11 +230,13 @@ def main():
                 policy = json.loads(path.read_text())["items"]
                 rows = collect(config["repos"], policy)
         key = args.failed or args.release
+        if key and rows[key]["pr"] in ("open", "draft"):
+            raise ValueError("열린 PR의 AO 세션과 예약을 유지하세요. --sync로 대기 전환 여부를 확인합니다.")
         if args.claim or key:
             active = workers()
             check_workers(policy, active)
             if key and (policy[key].get("claim") or policy[key].get("parked")) in active:
-                raise ValueError("실행 중인 AO 세션은 먼저 종료하세요.")
+                raise ValueError("AO에 유지된 세션입니다. 병합 후 자동 아카이브를 확인하세요.")
         if args.claim:
             chosen = reserve(rows, policy, list(dict.fromkeys(args.claim)), limit, "reserved")
             if chosen:
@@ -240,6 +244,10 @@ def main():
             print("예약", chosen)
         if key:
             entry = policy[key]
+            sid = entry.get("claim") or entry.get("parked")
+            if rows[key]["pr"] == "merged" and sid and sid != "reserved" and "launch" in entry:
+                if rows[key]["hold"] or not archived(key, entry, sid, rows[key]["number"]):
+                    raise ValueError("AO에서 병합된 PR의 아카이브를 확인해야 합니다.")
             if not (entry.pop("claim", None) or entry.pop("parked", None)):
                 raise ValueError("예약되지 않은 작업입니다.")
             entry.pop("pending", None)

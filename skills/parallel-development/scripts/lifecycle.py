@@ -3,7 +3,7 @@ import json
 import re
 import secrets
 
-from dispatch import ao, route, check_workers, review_prompt, can_park
+from dispatch import ao, route, check_workers, review_prompt, can_park, archived, pause_worker, resume_worker
 from feedback import inspect_pr
 
 
@@ -18,8 +18,21 @@ def receipt(sid, ticket, number, head):
                              content.splitlines()[-1] if content else ""))
 
 
-def reconcile_workers(rows, policy, active, digest, limit, save, *, followup=True, required_ci=None, eligible=None):
-    """기존 예약은 유지한다. 자동 반응 가능한 세션은 유휴 상태에도 슬롯을 점유한다."""
+def send_feedback(key, rules, sid, number, head, save):
+    run = rules["run"]
+    run["ticket"] = secrets.token_hex(16)
+    rules["pending"] = True
+    save()
+    ao("send", "--session", sid, "--client-message-id", run["ticket"], "--message",
+       f"승인된 이슈 {key}의 PR #{number}, 현재 HEAD {head}의 CI 실패와 리뷰 지적을 직접 확인하라. "
+       "승인 범위 안의 결함만 수정한다. 미해결 지적과 확인 결과를 보고한다. "
+       "초안 해제, 병합, 배포 금지. " + review_prompt(rules))
+    rules.pop("pending")
+    save()
+
+
+def reconcile_workers(rows, policy, active, digest, limit, save, *, followup=True, required_ci=None, eligible=None, pause=False):
+    """Board 세션을 유지하고 실행 중 또는 자동 반응 가능한 작업만 슬롯에 포함한다."""
     if type(limit) is not int or not 0 <= limit <= 4:
         raise ValueError("동시 실행 상한은 0부터 4까지")
     if not any(r.get("run") for r in policy.values()):
@@ -31,14 +44,18 @@ def reconcile_workers(rows, policy, active, digest, limit, save, *, followup=Tru
         if not run or not sid or rules.get("pending"):
             continue
         row = rows[key]
-        if run["approval"] != digest(row | {"head": ""}, rules):
-            rules["hold"] = "승인된 작업 범위 변경"
-            continue
         _, _, _, base, branch = route(key, rules)
         if row["pr"] in ("closed", "merged"):
-            if sid not in active and row["pr"] == "merged":
+            if (row["pr"] == "merged" and not row["hold"] and row.get("base") == base
+                    and row.get("branch") == branch and (rules.get("claim") or rules.get("parked"))
+                    and sid not in active and archived(key, rules, sid, row["number"])):
                 rules.pop("claim", None)
                 rules.pop("parked", None)
+                if rules.get("hold") == "PR이 열린 상태에서 AO 세션이 사라짐. Board와 세션 상태 재확인 필요":
+                    rules.pop("hold")
+            continue
+        if run["approval"] != digest(row | {"head": ""}, rules):
+            rules["hold"] = "승인된 작업 범위 변경"
             continue
         if row["pr"] not in ("draft", "open") or row["hold"] or row.get("base") != base or row.get("branch") != branch:
             continue
@@ -46,13 +63,41 @@ def reconcile_workers(rows, policy, active, digest, limit, save, *, followup=Tru
         if not number or not re.fullmatch(r"[0-9a-f]{40}", head):
             continue
         session = active.get(sid)
-        if session and session.get("activity") != "idle":
+        if session is None:
+            if rules.get("claim") or rules.get("parked"):
+                rules.setdefault("hold", "PR이 열린 상태에서 AO 세션이 사라짐. Board와 세션 상태 재확인 필요")
+            continue
+        if rules.get("hold") == "PR이 열린 상태에서 AO 세션이 사라짐. Board와 세션 상태 재확인 필요":
+            rules.pop("hold")
+        if session.get("activity") not in ("idle", "exited"):
             continue
         repo = key.split("#")[0]
         result = inspect_pr(repo, number, head, (required_ci or {}).get(repo, ()))
         reviewed = (rules.get("reviewed") == digest(row, rules) and
                     run.get("review_ticket") == run["ticket"] and run.get("review_number") == number) or receipt(sid, run["ticket"], number, head)
-        actionable = result["ci"] == "failed" or bool(result["threads"])
+        actionable = (result["ci"] == "failed" or bool(result["threads"]) or
+                      result["changes_requested"] or row.get("unresolved_threads", False))
+        if run.get("resume_needs_check"):
+            if not followup:
+                continue
+            if not actionable:
+                run.pop("resume_needs_check")
+            elif (rules.get("claim") == sid and session.get("activity") == "idle"
+                  and reviewed and not row["closed"] and not rules.get("hold")
+                  and (eligible is None or key in eligible)
+                  and not any(r.get("pending") for r in policy.values())):
+                # Resume가 먼저 시작한 AO 턴이 끝났으나 여전히 피드백이 있다.
+                # 동일 작업의 두 번째 수정을 현재 승인 범위와 HEAD를 다시 확인하고 요청한다.
+                run.pop("resume_needs_check")
+                if run.get("attempts", 0) >= 2:
+                    rules["hold"] = "자동 수정 반복 한도에 도달. 수동 확인 필요"
+                else:
+                    run["attempts"] += 1
+                    send_feedback(key, rules, sid, number, head, save)
+                    continue
+            else:
+                rules.setdefault("hold", "재개 후 현재 PR의 검토 증빙 또는 실행 상태 확인 필요")
+                continue
         if followup and rules.get("parked") and session is not None and rules["launch"].get("followup") and actionable:
             if not reviewed or row["closed"]:
                 rules["hold"] = "현재 PR의 독립 검토 증빙 또는 열린 이슈 확인 필요"
@@ -73,22 +118,26 @@ def reconcile_workers(rows, policy, active, digest, limit, save, *, followup=Tru
                 continue
             if sum(bool(r.get("claim")) for r in policy.values()) >= limit:
                 continue
-            fingerprint = json.dumps([head, result["ci"], result["threads"]], sort_keys=True)
+            fingerprint = json.dumps([head, result["ci"], result["threads"], result["changes_requested"],
+                                      row.get("unresolved_threads", False)], sort_keys=True)
             if run.get("last_feedback") == fingerprint:
                 rules["hold"] = "수정 요청 이후 동일한 검사 또는 리뷰가 미해결"
                 continue
             run["last_feedback"] = fingerprint
-            run["ticket"] = secrets.token_hex(16)
             run["attempts"] = run.get("attempts", 0) + 1
             rules["claim"] = rules.pop("parked")
             rules["pending"] = True
             save()
-            ao("send", "--session", sid, "--client-message-id", run["ticket"], "--message",
-               f"승인된 이슈 {key}의 PR #{number}, 현재 HEAD {head}의 CI 실패와 리뷰 지적을 직접 확인하라. "
-               "승인 범위 안의 결함만 수정한다. 미해결 지적과 확인 결과를 보고한다. "
-               "초안 해제, 병합, 배포 금지. " + review_prompt(rules))
-            rules.pop("pending")
-            save()
+            if session.get("activity") == "exited":
+                activity = resume_worker(sid)
+                if activity not in ("idle", "active"):
+                    raise ValueError("AO 재개 결과 확인 필요. 예약 유지")
+                # 다음 조정 때 네이티브 피드백 진행과 실제 원격 상태를 먼저 확인한다.
+                run["resume_needs_check"] = True
+                rules.pop("pending")
+                save()
+                continue
+            send_feedback(key, rules, sid, number, head, save)
             continue
         if not reviewed:
             continue
@@ -104,9 +153,13 @@ def reconcile_workers(rows, policy, active, digest, limit, save, *, followup=Tru
             row["checks_ok"] = result["ci"] == "passed"
         if result["threads"] or result["changes_requested"]:
             row["review_clear"] = False
-        if session is None:
-            rules.pop("claim", None)
-            rules.pop("parked", None)
-        elif rules.get("claim") and can_park(sid):
-            rules["parked"] = rules.pop("claim")
-        # AO의 기본 후속 검사가 켜진 작업은 직접 중복 메시지를 보내거나 슬롯을 반환하지 않는다.
+        if rules.get("claim") and not rules.get("hold"):
+            safe = can_park(sid)
+            # Watch가 후속 검토를 책임지는 승인된 작업에서만 런타임을 잠시 멈춘다.
+            if (not safe and pause and run.get("board_pause") is True
+                    and rules["launch"].get("followup") and not actionable):
+                safe = pause_worker(sid, head)
+                if not safe:
+                    print(key, "AO 런타임 대기 전환 미확인. 예약 유지", flush=True)
+            if safe:
+                rules["parked"] = rules.pop("claim")

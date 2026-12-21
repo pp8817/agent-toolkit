@@ -120,6 +120,7 @@ def collect(repos, targets):
         row["head"] = pr["headRefOid"] or ""
         row["hold"] |= len(found) != 1 or not valid or not row["head"]
         threads = pr["reviewThreads"]
+        row["unresolved_threads"] = any(not t["isResolved"] for t in threads["nodes"])
         row["review_clear"] = (pr["reviewDecision"] in (None, "APPROVED")
                                and threads["totalCount"] == len(threads["nodes"])
                                and all(t["isResolved"] for t in threads["nodes"]))
