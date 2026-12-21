@@ -117,14 +117,16 @@ def collect(repos, targets, namespaces=None):
         pr, valid = found[0]
         state = pr["state"].lower()
         row["pr"] = "draft" if state == "open" and pr["isDraft"] else state
-        row.update(number=pr.get("number"), branch=pr["headRefName"], base=pr["baseRefName"])
+        row.update(number=pr.get("number"), branch=pr["headRefName"], base=pr["baseRefName"],
+                   closing_issues=sorted(_key(node) for node in pr["closingIssuesReferences"]["nodes"]))
         row["head"] = pr["headRefOid"] or ""
         row["hold"] |= len(found) != 1 or not valid or not row["head"]
         threads = pr["reviewThreads"]
         row["unresolved_threads"] = any(not t["isResolved"] for t in threads["nodes"])
-        row["review_clear"] = (pr["reviewDecision"] in (None, "APPROVED")
-                               and threads["totalCount"] == len(threads["nodes"])
-                               and all(t["isResolved"] for t in threads["nodes"]))
+        row["threads_clear"] = (threads["totalCount"] == len(threads["nodes"])
+                                and all(t["isResolved"] for t in threads["nodes"]))
+        row["review_decision"] = pr["reviewDecision"]
+        row["review_clear"] = pr["reviewDecision"] in (None, "APPROVED") and row["threads_clear"]
         commits = pr["commits"]["nodes"]
         if len(commits) == 1 and commits[0]["commit"]["oid"] == row["head"]:
             checks = commits[0]["commit"]["statusCheckRollup"]

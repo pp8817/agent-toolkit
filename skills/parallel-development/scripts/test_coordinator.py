@@ -105,3 +105,34 @@ class ProjectMode(TestCase):
                 with patch("sys.argv", ["coordinator.py", str(config_path), "--sync"]):
                     main()
                 self.assertEqual(calls, ["labels", "project"])
+
+
+class MergeTickRecovery(TestCase):
+    def test_project_sync_failure_keeps_completed_tick_retriable(self):
+        key = "org/backend#7"
+        row = dict(key=key, title="test", body="scope", requires=[], closed=True, pr="merged", head="a"*40,
+                   hold=False, checks_ok=True, labels=[], base="develop", branch="feat/7", number=42)
+        rules = dict(scope="scope", resources=["schema"], launch=dict(project="backend", base="develop",
+                                                                        type="feat", publish="draft"))
+        approval = digest(row | {"head": ""}, rules)
+        rules.update(run=dict(approval=approval, session="s"), merge_approval=approval,
+                     merge_attempt=dict(completed=True), evidence="verified", verified=digest(row, rules))
+        config = dict(repos=["org/backend"], limit=4, auto_merge=True, items={key: rules}, project={"number": 1})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "policy.json"
+            from coordinator import save
+            save(path, config)
+            with patch("sys.argv", ["test", str(path), "--tick"]), patch("coordinator.collect", return_value={key: row}) as collect, \
+                 patch("coordinator.workers", return_value={}), patch("coordinator.reconcile_workers"), \
+                 patch("coordinator.labels") as labels, patch("coordinator.reconcile", side_effect=[ValueError("API"), None]) as project, \
+                 patch("auto_merge.command") as command, patch("coordinator.dispatch"):
+                with self.assertRaises(ValueError):
+                    main()
+                self.assertFalse(json.loads(path.read_text())["items"][key]["merge_attempt"].get("synced"))
+                main()
+                self.assertTrue(json.loads(path.read_text())["items"][key]["merge_attempt"]["synced"])
+                main()
+                self.assertEqual(collect.call_count, 2)
+                self.assertEqual(labels.call_count, 2)
+                self.assertEqual(project.call_count, 2)
+                command.assert_not_called()

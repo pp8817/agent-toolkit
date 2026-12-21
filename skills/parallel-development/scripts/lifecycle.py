@@ -5,6 +5,7 @@ import secrets
 
 from dispatch import ao, route, check_workers, review_prompt, can_park, archived, pause_worker, park_native_worker, resume_worker
 from feedback import inspect_pr
+from auto_merge import snapshot, identity, target_ci
 
 
 
@@ -18,13 +19,14 @@ def receipt(sid, ticket, number, head):
                              content.splitlines()[-1] if content else ""))
 
 
-def send_feedback(key, rules, sid, number, head, save):
+def send_feedback(key, rules, sid, number, head, save, *, integration=False):
     run = rules["run"]
     run["ticket"] = secrets.token_hex(16)
     rules["pending"] = True
     save()
+    extra = "현재 base와의 실제 병합 충돌 또는 최신 시험 병합 CI 실패도 확인하고 필요한 수정만 수행한다. " if integration else ""
     ao("send", "--steer", "--session", sid, "--client-message-id", run["ticket"], "--message",
-       f"승인된 이슈 {key}의 PR #{number}, 현재 HEAD {head}의 CI 실패와 리뷰 지적을 직접 확인하라. "
+       f"승인된 이슈 {key}의 PR #{number}, 현재 HEAD {head}의 CI 실패와 리뷰 지적을 직접 확인하라. " + extra +
        "승인 범위 안의 결함만 수정한다. 미해결 지적과 확인 결과를 보고한다. "
        "초안 해제, 병합, 배포 금지. " + review_prompt(rules))
     rules.pop("pending")
@@ -64,7 +66,7 @@ def check_attention(key, rules, session, row):
     print("총괄 확인 필요", key, sid, "AO 채팅 또는 승인 대기", flush=True)
 
 
-def reconcile_workers(rows, policy, active, digest, limit, save, *, followup=True, required_ci=None, eligible=None, pause=False, native=False):
+def reconcile_workers(rows, policy, active, digest, limit, save, *, followup=True, required_ci=None, eligible=None, pause=False, native=False, merge_keys=()):
     """Board 세션을 유지하고 실행 중 또는 자동 반응 가능한 작업만 슬롯에 포함한다."""
     if type(limit) is not int or not 0 <= limit <= 4:
         raise ValueError("동시 실행 상한은 0부터 4까지")
@@ -133,7 +135,18 @@ def reconcile_workers(rows, policy, active, digest, limit, save, *, followup=Tru
         result = inspect_pr(repo, number, head, (required_ci or {}).get(repo, ()))
         reviewed = (rules.get("reviewed") == digest(row, rules) and
                     run.get("review_ticket") == run["ticket"] and run.get("review_number") == number) or receipt(sid, run["ticket"], number, head)
-        actionable = (result["ci"] == "failed" or bool(result["threads"]) or
+        conflict = False
+        target_failed = False
+        if (key in merge_keys and rules["launch"].get("followup")
+                and (rules.get("parked") or run.get("resume_needs_check"))):
+            pr = snapshot(repo, number)
+            if not identity(pr, repo, row) or pr["state"] != "open":
+                continue
+            conflict = pr["mergeable"] is False and pr["merge_state"] == "dirty"
+            required = (required_ci or {}).get(repo)
+            if pr["mergeable"] is True and required:
+                target_failed = target_ci(repo, pr, required) == "failed"
+        actionable = (conflict or target_failed or result["ci"] == "failed" or bool(result["threads"]) or
                       result["changes_requested"] or row.get("unresolved_threads", False))
         if run.get("resume_needs_check") and (not native or pause):
             if not followup:
@@ -151,7 +164,7 @@ def reconcile_workers(rows, policy, active, digest, limit, save, *, followup=Tru
                     rules["hold"] = "자동 수정 반복 한도에 도달. 수동 확인 필요"
                 else:
                     run["attempts"] += 1
-                    send_feedback(key, rules, sid, number, head, save)
+                    send_feedback(key, rules, sid, number, head, save, integration=conflict or target_failed)
                     continue
             else:
                 rules.setdefault("hold", "재개 후 현재 PR의 검토 증빙 또는 실행 상태 확인 필요")
@@ -176,8 +189,11 @@ def reconcile_workers(rows, policy, active, digest, limit, save, *, followup=Tru
                 continue
             if sum(bool(r.get("claim")) for r in policy.values()) >= limit:
                 continue
-            fingerprint = json.dumps([head, result["ci"], result["threads"], result["changes_requested"],
-                                      row.get("unresolved_threads", False)], sort_keys=True)
+            feedback = [head, result["ci"], result["threads"], result["changes_requested"],
+                        row.get("unresolved_threads", False)]
+            if conflict or target_failed:
+                feedback.append([pr["base_sha"], conflict, target_failed])
+            fingerprint = json.dumps(feedback, sort_keys=True)
             if run.get("last_feedback") == fingerprint:
                 rules["hold"] = "수정 요청 이후 동일한 검사 또는 리뷰가 미해결"
                 continue
@@ -200,7 +216,7 @@ def reconcile_workers(rows, policy, active, digest, limit, save, *, followup=Tru
                 rules.pop("pending")
                 save()
                 continue
-            send_feedback(key, rules, sid, number, head, save)
+            send_feedback(key, rules, sid, number, head, save, integration=conflict or target_failed)
             continue
         if not reviewed:
             continue

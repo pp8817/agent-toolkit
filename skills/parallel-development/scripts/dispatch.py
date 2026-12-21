@@ -15,16 +15,27 @@ def ao(*args):
     return json.loads(result.stdout)
 
 
-def workers():
+def workers(policy=None, workspace_project=None):
     sessions = ao("session", "ls")["data"]
     if not isinstance(sessions, list):
         raise ValueError("AO 세션 목록 확인 필요")
+    projects = {r.get("launch", {}).get("project") for r in (policy or {}).values()} - {None}
+    if workspace_project:
+        projects.add(workspace_project)
+    owners = {sid for r in (policy or {}).values() for sid in
+              (r.get("claim"), r.get("parked"), (r.get("run") or {}).get("session")) if sid and sid != "reserved"}
     result = {}
+    seen = set()
     for session in sessions:
         sid = session["id"]
-        if not sid or sid in result or session["role"] != "worker" or session["isTerminated"] is not False:
+        if not sid or sid in seen:
             raise ValueError("잘못된 AO 세션 정보")
-        result[sid] = session
+        seen.add(sid)
+        # 등록된 담당 세션은 프로젝트 불일치도 검출할 수 있도록 포함한다.
+        if not projects or session.get("projectId") in projects or sid in owners:
+            if session["role"] != "worker" or session["isTerminated"] is not False:
+                raise ValueError("잘못된 AO 세션 정보")
+            result[sid] = session
     return result
 
 

@@ -257,3 +257,33 @@ class LifecycleTests(TestCase):
         self.assertEqual(park.call_count, 2)
         self.assertEqual(self.rules["parked"], "s")
         self.assertNotIn("parking", self.rules["run"])
+
+
+    def test_conflict_and_integration_failure_use_existing_reservation(self):
+        for conflict in (True, False):
+            with self.subTest(conflict=conflict):
+                self.rules.pop('pending', None)
+                self.rules.pop('hold', None)
+                self.rules.pop('claim', None)
+                self.rules['parked'] = 's'
+                self.rules['run'].pop('last_feedback', None)
+                self.rules['run']['attempts'] = 0
+                pr = dict(state='open', mergeable=not conflict, merge_state='dirty' if conflict else 'clean', base_sha='b'*40)
+                with patch('lifecycle.can_park', return_value=True), patch('lifecycle.snapshot', return_value=pr), \
+                     patch('lifecycle.identity', return_value=True), patch('lifecycle.target_ci', return_value='failed'), \
+                     patch('lifecycle.ao') as send:
+                    reconcile_workers(self.rows, self.policy, self.active, digest, 4, self.save,
+                                      merge_keys={KEY}, required_ci={'org/backend': ['verify']})
+                    send.assert_called_once()
+                    self.assertIn('시험 병합 CI 실패', send.call_args.args[-1])
+                    self.assertEqual(self.rules['claim'], 's')
+
+    def test_legacy_fingerprint_still_prevents_duplicate_feedback(self):
+        import json
+        self.rules['parked'] = self.rules.pop('claim')
+        self.result['ci'] = 'failed'
+        self.rules['run']['last_feedback'] = json.dumps([HEAD, 'failed', [], False, False], sort_keys=True)
+        with patch('lifecycle.can_park', return_value=True), patch('lifecycle.ao') as send:
+            self.run_cycle()
+            send.assert_not_called()
+        self.assertIn('hold', self.rules)

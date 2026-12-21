@@ -12,6 +12,7 @@ import tempfile
 import time
 from urllib.parse import quote
 
+from auto_merge import cycle as merge_cycle, enabled as merge_enabled
 from dispatch import archived, check_workers, preflight, spawn, workers
 from engine import evaluate
 from github_read import collect
@@ -115,7 +116,7 @@ def dispatch(path, config, rows):
         if (current["pr"] != "none" or current["hold"] or current["closed"]
                 or rules["approval"] != digest(current, rules)):
             raise ValueError(f"{key} 실행 직전 이슈 또는 PR 변경. 다시 계획하세요.")
-        active = workers()
+        active = workers(policy, config.get("workspace", {}).get("project"))
         check_workers(policy, active)
         if any(r.get("pending") for r in policy.values()):
             raise ValueError("이전 실행 결과 확인 필요")
@@ -133,7 +134,7 @@ def dispatch(path, config, rows):
             rules["claim"] = sid
             if "run" in rules:
                 rules["run"]["session"] = sid
-            after = workers()
+            after = workers(policy, config.get("workspace", {}).get("project"))
             if sid not in after:
                 raise ValueError("신규 작업자 조회 실패")
             check_workers(policy, after)
@@ -166,7 +167,7 @@ def watch(path, sync, interval, duration):
                            (r.get("claim") or r.get("parked")) for r in policy.values()):
                     break
                 rows = collect(config["repos"], policy, config.get("workspace", {}).get("namespaces"))
-                reconcile_workers(rows, policy, workers(), digest, config["limit"], lambda: save(path, config), required_ci=config.get("required_ci"),
+                reconcile_workers(rows, policy, workers(policy, config.get("workspace", {}).get("project")), digest, config["limit"], lambda: save(path, config), required_ci=config.get("required_ci"),
                                   eligible=feedback_eligible(rows, policy, config["limit"]),
                                   pause=config.get("board_pause") is True)
                 save(path, config)
@@ -241,34 +242,41 @@ def main():
             raise ValueError("이슈 키 확인 필요")
         limit = config["limit"]
         if args.tick and not any(r.get("approval") or (r.get("run") and (r.get("claim") or r.get("parked")))
+                                 or (merge_enabled(config, r) and r.get("merge_attempt") and not r["merge_attempt"].get("synced"))
                                  for r in policy.values()):
             return
         rows = collect(config["repos"], policy, config.get("workspace", {}).get("namespaces"))
         if args.preflight:
-            check_workers(policy, workers())
+            check_workers(policy, workers(policy, config.get("workspace", {}).get("project")))
             for key in args.preflight:
                 print("대상 확인", key, preflight(key, policy[key]))
         dispatch_error = None
         if args.dispatch or args.sync and any(r.get("run") for r in policy.values()):
             try:
-                reconcile_workers(rows, policy, workers(), digest, config["limit"], lambda: save(path, config), followup=args.dispatch, required_ci=config.get("required_ci"),
+                reconcile_workers(rows, policy, workers(policy, config.get("workspace", {}).get("project")), digest, config["limit"], lambda: save(path, config), followup=args.dispatch, required_ci=config.get("required_ci"),
                                   eligible=feedback_eligible(rows, policy, config["limit"]),
                                   native=config.get("native_supervision") is True,
-                                  pause=config.get("board_pause") is True)
+                                  pause=config.get("board_pause") is True,
+                                  merge_keys={k for k, r in policy.items() if merge_enabled(config, r)} if args.dispatch else ())
                 save(path, config)
                 if args.dispatch:
-                    dispatch(path, config, rows)
+                    changed = merge_cycle(config, rows, digest, assemble, lambda: save(path, config))
+                    if changed:
+                        rows = collect(config["repos"], policy, config.get("workspace", {}).get("namespaces"))
+                    else:
+                        dispatch(path, config, rows)
             except Exception as error:
                 if not args.sync:
                     raise
                 dispatch_error = error
-                policy = json.loads(path.read_text())["items"]
+                config = json.loads(path.read_text())
+                policy = config["items"]
                 rows = collect(config["repos"], policy, config.get("workspace", {}).get("namespaces"))
         key = args.failed or args.release
         if key and rows[key]["pr"] in ("open", "draft"):
             raise ValueError("열린 PR의 AO 세션과 예약을 유지하세요. --sync로 대기 전환 여부를 확인합니다.")
         if args.claim or key:
-            active = workers()
+            active = workers(policy, config.get("workspace", {}).get("project"))
             check_workers(policy, active)
             if key and (policy[key].get("claim") or policy[key].get("parked")) in active:
                 raise ValueError("AO에 유지된 세션입니다. 병합 후 자동 아카이브를 확인하세요.")
@@ -298,6 +306,12 @@ def main():
                 labels(key, rows[key]["labels"], outcome["state"])
         if args.sync and config.get("project") is not None:
             reconcile(config)
+        if args.sync:
+            for rules in policy.values():
+                event = rules.get("merge_attempt", {})
+                if event.get("completed") and not event.get("synced"):
+                    event["synced"] = True
+                    save(path, config)
         if args.tick:
             print("실행 예약", sum(bool(r.get("claim")) for r in policy.values()),
                   "대기 세션", sum(bool(r.get("parked")) for r in policy.values()), flush=True)

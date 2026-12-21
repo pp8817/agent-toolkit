@@ -79,7 +79,7 @@ def _record(ci, rabbit, trusted, name, state, message):
         rabbit.append("passed" if state == "success" else "failed")
 
 
-def _inspect(repo, number, sha, required_checks):
+def _inspect(repo, number, sha, required_checks, thread_head=None, details=False):
     base = f"repos/{repo}"
     commit = f"{base}/commits/{sha}"
     ci, rabbit = [], []
@@ -127,13 +127,17 @@ def _inspect(repo, number, sha, required_checks):
                     rabbit = ["limited"]
     if "skipped" in rabbit:
         rabbit.append("pending")
+    ci_details = {"ci_observed": bool(ci), "ci_pending": "pending" in ci}
     if not successful_checks or not set(required_checks).issubset(successful_checks):
         ci.append("pending")
-    return dict(ci=_result(ci), rabbit=_result(rabbit), threads=_threads(repo, number, sha),
-                changes_requested="CHANGES_REQUESTED" in opinions.values())
+    result = dict(ci=_result(ci), rabbit=_result(rabbit), threads=_threads(repo, number, thread_head or sha),
+                  changes_requested="CHANGES_REQUESTED" in opinions.values())
+    if details:
+        result.update(ci_details)
+    return result
 
 
-def inspect_pr(repo, number, sha, required_checks=()):
+def inspect_pr(repo, number, sha, required_checks=(), *, thread_head=None, details=False):
     if (not isinstance(repo, str) or not isinstance(sha, str)
             or not re.fullmatch(r"[\w.-]+/[\w.-]+", repo) or not re.fullmatch(r"[1-9]\d*", str(number))
             or not re.fullmatch(r"[a-f0-9]{40}", sha)):
@@ -141,6 +145,6 @@ def inspect_pr(repo, number, sha, required_checks=()):
     try:
         if not isinstance(required_checks, (tuple, list)) or not all(isinstance(x, str) and x for x in required_checks):
             raise ValueError("필수 CI 검사 목록 오류")
-        return _inspect(repo, number, sha, required_checks)
+        return _inspect(repo, number, sha, required_checks, thread_head, details)
     except (OSError, subprocess.SubprocessError, LookupError, ValueError, TypeError, AttributeError):
         raise ValueError("PR 피드백을 확인할 수 없습니다.") from None

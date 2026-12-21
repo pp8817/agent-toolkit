@@ -27,7 +27,7 @@ class Dispatch(TestCase):
         self.enterContext(patch("builtins.print"))
         self.collect = self.enterContext(patch("coordinator.collect", return_value=self.rows))
         self.enterContext(patch("coordinator.preflight", return_value="sha"))
-        self.enterContext(patch("coordinator.workers", side_effect=lambda: self.sessions.copy()))
+        self.enterContext(patch("coordinator.workers", side_effect=lambda *args: self.sessions.copy()))
         self.launch = self.enterContext(patch("coordinator.spawn", side_effect=self.start))
 
     def write(self):
@@ -283,3 +283,24 @@ class Dispatch(TestCase):
         self.invoke("--tick")
         self.collect.assert_not_called()
         self.launch.assert_not_called()
+
+
+class WorkerScope(TestCase):
+    def test_projectless_and_other_projects_do_not_block(self):
+        from dispatch import workers, check_workers
+        def session(sid, project):
+            return dict(id=sid, projectId=project, isTerminated=False, role="worker", issueId="7",
+                        branch="feat/7", harness="codex")
+        policy = {"org/backend#7": dict(claim="known", scope="scope", launch=dict(
+            project="backend", base="develop", type="feat", publish="local"))}
+        listed = [session("known", "backend"), session("standalone", None), session("unrelated", "other")]
+        with patch("dispatch.ao", return_value={"data": listed}):
+            self.assertEqual(set(workers(policy)), {"known"})
+            check_workers(policy, workers(policy))
+            listed.append(session("unknown", "backend"))
+            with self.assertRaises(ValueError):
+                check_workers(policy, workers(policy))
+            listed.pop()
+            listed[0]["projectId"] = "other"
+            with self.assertRaises(ValueError):
+                check_workers(policy, workers(policy))
