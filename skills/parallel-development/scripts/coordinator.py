@@ -72,7 +72,13 @@ def labels(key, previous, state):
     if target not in old:
         subprocess.run(["gh", "api", "-X", "POST", endpoint, "-f", "labels[]="+target, "--silent"], check=True)
     for obsolete in sorted(old - {target}):
-        subprocess.run(["gh", "api", "-X", "DELETE", endpoint+"/"+quote(obsolete, safe=""), "--silent"], check=True)
+        try:
+            subprocess.run(["gh", "api", "-X", "DELETE", endpoint+"/"+quote(obsolete, safe=""), "--silent"], check=True)
+        except subprocess.CalledProcessError:
+            # 작업자가 이미 같은 라벨을 제거한 경우 최신 상태로 확인하고 수렴한다.
+            actual = json.loads(subprocess.check_output(["gh", "api", endpoint+"?per_page=100"]))
+            if obsolete in {x["name"] for x in actual}:
+                raise
     actual = json.loads(subprocess.check_output(["gh", "api", endpoint+"?per_page=100"]))
     if {x["name"] for x in actual} & LABELS != {target}:
         raise ValueError(f"{key} 라벨 재확인 필요")
@@ -139,6 +145,7 @@ def feedback_eligible(rows, policy, limit):
 def watch(path, sync, interval, duration):
     """한 번 승인된 큐를 일반 프로세스로 조정한다. 반복 호출 사이에 정책 잠금을 해제한다."""
     deadline = time.monotonic() + duration
+    project_pending = set()
     with path.with_suffix(".watch.lock").open("a") as watch_lock:
         fcntl.flock(watch_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         while True:
@@ -157,13 +164,21 @@ def watch(path, sync, interval, duration):
                 dispatch(path, config, rows)
                 if sync:
                     result = evaluate(assemble(rows, policy), config["limit"])
-                    changed = []
                     for key, outcome in result.items():
                         if set(rows[key]["labels"]) & LABELS != {"agent:"+outcome["state"]}:
-                            labels(key, rows[key]["labels"], outcome["state"])
-                            changed.append(key)
-                    if changed and config.get("project") is not None:
-                        reconcile(config, changed)
+                            try:
+                                labels(key, rows[key]["labels"], outcome["state"])
+                            except (subprocess.CalledProcessError, ValueError) as error:
+                                print("라벨 재조회 필요", key, type(error).__name__, flush=True)
+                                continue
+                            project_pending.add(key)
+                    if project_pending and config.get("project") is not None:
+                        try:
+                            reconcile(config, sorted(project_pending))
+                        except (subprocess.CalledProcessError, ValueError, RuntimeError) as error:
+                            print("Project 재조회 필요", type(error).__name__, flush=True)
+                        else:
+                            project_pending.clear()
             if time.monotonic() >= deadline:
                 break
             time.sleep(min(interval, max(0, deadline-time.monotonic())))

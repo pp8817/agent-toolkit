@@ -23,12 +23,45 @@ def send_feedback(key, rules, sid, number, head, save):
     run["ticket"] = secrets.token_hex(16)
     rules["pending"] = True
     save()
-    ao("send", "--session", sid, "--client-message-id", run["ticket"], "--message",
+    ao("send", "--steer", "--session", sid, "--client-message-id", run["ticket"], "--message",
        f"승인된 이슈 {key}의 PR #{number}, 현재 HEAD {head}의 CI 실패와 리뷰 지적을 직접 확인하라. "
        "승인 범위 안의 결함만 수정한다. 미해결 지적과 확인 결과를 보고한다. "
        "초안 해제, 병합, 배포 금지. " + review_prompt(rules))
     rules.pop("pending")
     save()
+
+
+ATTENTION_HOLD = "PR 게시 전 작업자 응답 대기. 최신 AO 채팅 확인 필요"
+
+
+def check_attention(key, rules, session, row):
+    """PR 생성 전 유휴 또는 입력 대기 작업을 한 번만 보고한다."""
+    run = rules["run"]
+    if row["pr"] != "none" or session and (session.get("activity") == "active" or session.get("prs")):
+        run.pop("attention", None)
+        if rules.get("hold") == ATTENTION_HOLD:
+            rules.pop("hold")
+        return
+    sid = rules.get("claim")
+    if not sid:
+        return
+    session = session or {}
+    activity = session.get("activity", "missing")
+    status = session.get("status")
+    waiting = activity in ("waiting", "waiting_for_input", "needs_input", "blocked", "missing", "exited", "awaiting_input", "awaiting_approval") or status in (
+        "waiting", "needs_input", "needs-input", "blocked", "stuck", "error")
+    if activity != "idle" and not waiting:
+        return
+    turns = ao("session", "history", sid, "--limit", "1")["turns"] if session else []
+    latest = turns[0] if turns else {}
+    if not waiting and not latest.get("agentResponse"):
+        return
+    event = {"session": sid, "activity": activity, "status": status, "at": latest.get("at")}
+    if run.get("attention") == event:
+        return
+    run["attention"] = event
+    rules.setdefault("hold", ATTENTION_HOLD)
+    print("총괄 확인 필요", key, sid, "AO 채팅 또는 승인 대기", flush=True)
 
 
 def reconcile_workers(rows, policy, active, digest, limit, save, *, followup=True, required_ci=None, eligible=None, pause=False):
@@ -44,6 +77,7 @@ def reconcile_workers(rows, policy, active, digest, limit, save, *, followup=Tru
         if not run or not sid or rules.get("pending"):
             continue
         row = rows[key]
+        check_attention(key, rules, active.get(sid), row)
         _, _, _, base, branch = route(key, rules)
         if row["pr"] in ("closed", "merged"):
             if (row["pr"] == "merged" and not row["hold"] and row.get("base") == base

@@ -59,6 +59,21 @@ class Reservation(TestCase):
             self.assertEqual(run.call_count, 2)
             self.assertNotIn("chore", str(run.call_args_list))
 
+    def test_label_already_removed_by_worker(self):
+        import subprocess
+        with patch("coordinator.subprocess.run", side_effect=[None, subprocess.CalledProcessError(1, ["gh"])]), patch(
+                "coordinator.subprocess.check_output", return_value='[{"name":"agent:review"},{"name":"chore"}]'):
+            with patch("coordinator.time.sleep"):
+                labels("org/be#1", ["agent:working"], "review")
+
+    def test_real_label_removal_failure_not_ignored(self):
+        import subprocess
+        with patch("coordinator.subprocess.run", side_effect=[None, subprocess.CalledProcessError(1, ["gh"])]), patch(
+                "coordinator.subprocess.check_output", return_value='[{"name":"agent:working"},{"name":"agent:review"}]'):
+            with self.assertRaises(subprocess.CalledProcessError):
+                labels("org/be#1", ["agent:working"], "review")
+
+
 class ProjectMode(TestCase):
     def test_project_only_without_queue(self):
         with tempfile.TemporaryDirectory() as td:

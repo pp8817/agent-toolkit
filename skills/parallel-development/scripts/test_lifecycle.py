@@ -76,7 +76,7 @@ class LifecycleTests(TestCase):
         self.assertNotIn("pending", self.rules)
         self.assertEqual(self.rules["run"]["attempts"], 1)
         send.assert_called_once()
-        self.assertEqual(send.call_args.args[:3], ("send", "--session", "s"))
+        self.assertEqual(send.call_args.args[:4], ("send", "--steer", "--session", "s"))
 
     def test_external_head_requires_fresh_receipt(self):
         self.rules["parked"] = self.rules.pop("claim")
@@ -161,3 +161,24 @@ class LifecycleTests(TestCase):
             reconcile_workers(self.rows, self.policy, self.active, digest, 4, self.save, pause=True)
         pause.assert_not_called()
         self.assertEqual(self.rules["claim"], "s")
+
+    def test_attention_for_idle_before_pr_reports_once(self):
+        self.row.update(pr="none", head="")
+        from lifecycle import check_attention, ATTENTION_HOLD
+        with patch("lifecycle.ao", return_value={"turns": [{"at": "2026-01-01", "agentResponse": "blocked"}]}), patch("builtins.print") as report:
+            check_attention(KEY, self.rules, self.active["s"], self.row)
+            check_attention(KEY, self.rules, self.active["s"], self.row)
+            report.assert_called_once()
+        self.assertEqual(self.rules["hold"], ATTENTION_HOLD)
+        self.assertEqual(self.rules["run"]["attention"]["session"], "s")
+        self.active["s"]["activity"] = "active"
+        check_attention(KEY, self.rules, self.active["s"], self.row)
+        self.assertNotIn("attention", self.rules["run"])
+        self.assertNotIn("hold", self.rules)
+
+    def test_pr_already_exists_does_not_create_attention(self):
+        from lifecycle import check_attention
+        with patch("lifecycle.ao") as cli:
+            check_attention(KEY, self.rules, self.active["s"], self.row)
+        cli.assert_not_called()
+        self.assertNotIn("attention", self.rules["run"])
