@@ -182,3 +182,8 @@ class LifecycleTests(TestCase):
             check_attention(KEY, self.rules, self.active["s"], self.row)
         cli.assert_not_called()
         self.assertNotIn("attention", self.rules["run"])
+
+    def test_codex_canonical_reviewer_id_receipt(self):
+        with patch("lifecycle.ao", return_value={"turns": [{"agentResponse": "REVIEWED ticket 42 "+HEAD+" /root/issue30_doc_review"}]}):
+            self.assertTrue(receipt("s", "ticket", 42, HEAD))
+            self.assertFalse(receipt("s", "ticket", 43, HEAD))

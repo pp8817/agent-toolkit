@@ -14,7 +14,7 @@ def receipt(sid, ticket, number, head):
         return False
     content = turns[0]["agentResponse"].rstrip()
     return bool(re.fullmatch(r"REVIEWED " + re.escape(ticket) + " " + str(number)
-                             + " " + re.escape(head) + r" [A-Za-z0-9_-]+",
+                             + " " + re.escape(head) + r" (?:[A-Za-z0-9_-]+|/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*)",
                              content.splitlines()[-1] if content else ""))
 
 
