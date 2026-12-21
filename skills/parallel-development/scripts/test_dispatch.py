@@ -1,0 +1,168 @@
+# 승인 범위와 실제 AO 배정의 일치 여부 및 실패 시 예약 유지를 검사한다.
+import json
+import tempfile
+from pathlib import Path
+from unittest import TestCase
+from unittest.mock import patch
+
+from coordinator import digest, main, save
+from dispatch import preflight, spawn
+
+
+class Dispatch(TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "plan.json"
+        self.rows, self.policy, self.sessions = {}, {}, {}
+        self.a, self.b, self.c = "org/backend#7", "org/infra#7", "org/backend#8"
+        for key in (self.a, self.b, self.c):
+            repo = key.split("#")[0].split("/")[1]
+            row = self.rows[key] = dict(key=key, title="test", body="untrusted", requires=[],
+                                        closed=False, pr="none", head="", hold=False, checks_ok=False)
+            rules = self.policy[key] = dict(resources=[key], scope="test",
+                launch=dict(project=repo, type="feat", base="develop", publish="local"))
+            rules["approval"] = digest(row, rules)
+        self.write()
+        self.enterContext(patch("builtins.print"))
+        self.collect = self.enterContext(patch("coordinator.collect", return_value=self.rows))
+        self.enterContext(patch("coordinator.preflight", return_value="sha"))
+        self.enterContext(patch("coordinator.workers", side_effect=lambda: self.sessions.copy()))
+        self.launch = self.enterContext(patch("coordinator.spawn", side_effect=self.start))
+
+    def write(self):
+        save(self.path, dict(items=self.policy, repos=["org/backend", "org/infra"], limit=2))
+
+    def read(self):
+        return json.loads(self.path.read_text())["items"]
+
+    def invoke(self, *args):
+        with patch("sys.argv", ["test", str(self.path), *args]):
+            main()
+
+    def start(self, key, rules, sha):
+        stored = self.read()[key]
+        self.assertTrue(stored["pending"])
+        self.assertEqual(stored["claim"], "reserved")
+        self.assertNotIn("approval", stored)
+        sid = "worker-" + str(len(self.sessions))
+        number = key.split("#")[1]
+        self.sessions[sid] = dict(projectId=rules["launch"]["project"], issueId=number,
+                                  branch="feat/" + number, harness="codex")
+        return sid
+
+    def test_same_number_different_repos_and_capacity(self):
+        self.invoke()
+        self.launch.assert_not_called()
+        self.invoke("--dispatch")
+        self.invoke("--dispatch")
+        self.assertEqual(self.launch.call_count, 2)
+        p = self.read()
+        self.assertNotEqual(p[self.a]["claim"], p[self.b]["claim"])
+        self.assertNotIn("claim", p[self.c])
+        with self.assertRaises(ValueError):
+            self.invoke("--release", self.a)
+
+    def test_stale_approval_and_manual_reservation(self):
+        self.policy[self.a]["launch"]["publish"] = "draft"
+        self.policy[self.b]["launch"]["project"] = "wrong"
+        del self.policy[self.c]["launch"]
+        self.policy[self.c]["approval"] = digest(self.rows[self.c], self.policy[self.c])
+        self.write()
+        self.invoke("--dispatch")
+        self.launch.assert_not_called()
+
+    def test_unknown_worker_and_untrusted_permissions(self):
+        self.path.chmod(0o644)
+        with patch("sys.stderr"), self.assertRaises(SystemExit):
+            self.invoke("--dispatch")
+        self.path.chmod(0o600)
+        self.sessions["unknown"] = {}
+        with self.assertRaises(ValueError):
+            self.invoke("--dispatch")
+        self.launch.assert_not_called()
+
+    def test_new_pr_before_launch(self):
+        self.collect.side_effect = [self.rows, {self.a: self.rows[self.a] | {"pr": "draft"}}]
+        with self.assertRaises(ValueError):
+            self.invoke("--dispatch")
+        self.launch.assert_not_called()
+
+    def test_ambiguous_second_launch(self):
+        def timeout(key, rules, sha):
+            sid = self.start(key, rules, sha)
+            if key == self.b:
+                raise TimeoutError()
+            return sid
+        self.launch.side_effect = timeout
+        with self.assertRaises(RuntimeError):
+            self.invoke("--dispatch")
+        p = self.read()
+        self.assertEqual(p[self.a]["claim"], "worker-0")
+        self.assertTrue(p[self.b]["pending"])
+        self.invoke("--dispatch")
+        with self.assertRaises(ValueError):
+            self.invoke("--failed", self.b)
+        self.sessions.pop("worker-1")
+        self.invoke("--failed", self.b)
+        self.assertEqual(self.read()[self.b]["failures"], 1)
+        self.assertNotIn("approval", self.read()[self.b])
+        self.assertEqual(self.launch.call_count, 2)
+
+    def test_wrong_session_branch(self):
+        def mismatch(*args):
+            sid = self.start(*args)
+            self.sessions[sid]["branch"] = "other"
+            return sid
+        self.launch.side_effect = mismatch
+        with self.assertRaises(RuntimeError):
+            self.invoke("--dispatch")
+        self.assertTrue(self.read()[self.a]["pending"])
+
+    def test_spawn_arguments(self):
+        with patch("dispatch.ao", return_value={"session": {"id": "s", "provisionState": "ready"}}) as cli:
+            self.assertEqual(spawn(self.a, self.policy[self.a], "sha"), "s")
+        args = cli.call_args.args
+        for flag, value in (("--issue", "7"), ("--branch", "feat/7"), ("--permission", "default"),
+                            ("--project", "backend"), ("--harness", "codex"), ("--base", "develop")):
+            self.assertEqual(args[args.index(flag)+1], value)
+        self.assertNotIn("untrusted", args[-1])
+        self.assertIn("푸시와 PR 생성 금지", args[-1])
+
+    def test_preflight(self):
+        origin = "https://github.com/org/backend.git"
+        info = dict(id="backend", repo=origin, kind="single_repo", path="/fixture",
+                    defaultBranch="develop", config={})
+        with patch("dispatch.ao", return_value={"project": info}), patch("dispatch.subprocess.check_output") as git:
+            for refs, local, sha in (("sha refs/heads/fix/7", "", "sha"),
+                                     ("", "refs/heads/chore/7", "sha"), ("", "", "old")):
+                git.side_effect = [origin, origin, "sha refs/heads/develop\n"+refs, local, sha, sha]
+                with self.assertRaises(ValueError):
+                    preflight(self.a, self.policy[self.a])
+            git.side_effect = [origin, origin, "sha refs/heads/develop", "", "sha", "sha"]
+            self.assertEqual(preflight(self.a, self.policy[self.a]), "sha")
+            info["repo"] = "https://github.com/other/backend"
+            with self.assertRaises(ValueError):
+                preflight(self.a, self.policy[self.a])
+
+    def test_partial_failure_syncs_saved_reservations(self):
+        for row in self.rows.values():
+            row["labels"] = []
+        def timeout(key, rules, sha):
+            if key == self.b:
+                raise TimeoutError()
+            return self.start(key, rules, sha)
+        self.launch.side_effect = timeout
+        with patch("coordinator.labels") as labels, self.assertRaises(RuntimeError):
+            self.invoke("--dispatch", "--sync")
+        labels.assert_any_call(self.a, [], "working")
+        labels.assert_any_call(self.b, [], "blocked")
+        self.assertTrue(self.read()[self.b]["pending"])
+
+    def test_preflight_and_project_sync_are_separate(self):
+        self.invoke("--preflight", self.a)
+        for args in (("--dispatch", "--project-sync"), ("--preflight", self.a, "--sync")):
+            with patch("sys.stderr"), self.assertRaises(SystemExit):
+                self.invoke(*args)
+        self.launch.assert_not_called()
+        self.assertEqual(self.read(), self.policy)
