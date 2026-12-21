@@ -28,9 +28,12 @@ class LifecycleTests(TestCase):
         self.save = Mock()
         self.enterContext(patch("lifecycle.receipt", return_value=True))
         self.enterContext(patch("lifecycle.inspect_pr", return_value=self.result))
+        self.pr_state = dict(state="open", mergeable=True, merge_state="unstable")
+        self.enterContext(patch("lifecycle.snapshot", return_value=self.pr_state))
+        self.enterContext(patch("lifecycle.identity", return_value=True))
 
-    def run_cycle(self):
-        reconcile_workers(self.rows, self.policy, self.active, digest, 4, self.save)
+    def run_cycle(self, **kwargs):
+        reconcile_workers(self.rows, self.policy, self.active, digest, 4, self.save, **kwargs)
 
     def test_native_automation_occupies_slot(self):
         with patch("lifecycle.can_park", return_value=False):
@@ -287,3 +290,61 @@ class LifecycleTests(TestCase):
             self.run_cycle()
             send.assert_not_called()
         self.assertIn('hold', self.rules)
+
+
+    def test_rabbit_opt_out_changes_readiness_and_rollback(self):
+        for rabbit in ("pending", "skipped", "failed"):
+            with self.subTest(rabbit=rabbit), patch("lifecycle.can_park", return_value=False):
+                self.result["rabbit"] = rabbit
+                self.row["checks_ok"] = False  # GitHub rollup includes the bot.
+                self.run_cycle(require_coderabbit=False)
+                self.assertEqual(evaluate(assemble(self.rows, self.policy))[KEY]["state"], "merge-ready")
+                self.row["checks_ok"] = False  # next GitHub collection
+                self.run_cycle(require_coderabbit=True)
+                self.assertEqual(evaluate(assemble(self.rows, self.policy))[KEY]["state"], "review")
+
+    def test_rabbit_opt_out_keeps_other_ci_and_actual_review(self):
+        self.result["rabbit"] = "failed"
+        for result, expected in ((dict(ci="failed"), "review"), (dict(ci="pending"), "review"),
+                                 (dict(threads=["unresolved"]), "review"), (dict(changes_requested=True), "review")):
+            with self.subTest(result=result), patch("lifecycle.can_park", return_value=False):
+                self.result.update(ci="passed", threads=[], changes_requested=False)
+                self.result.update(result)
+                self.row.update(checks_ok=True, review_clear=True)
+                self.run_cycle(require_coderabbit=False)
+                self.assertEqual(evaluate(assemble(self.rows, self.policy))[KEY]["state"], expected)
+
+    def test_opt_out_only_actual_feedback_reactivates_parked(self):
+        self.rules["parked"] = self.rules.pop("claim")
+        self.result["rabbit"] = "failed"
+        with patch("lifecycle.can_park", return_value=True), patch("lifecycle.ao") as send:
+            self.run_cycle(require_coderabbit=False)
+            send.assert_not_called()
+            self.assertEqual(self.rules["parked"], "s")
+            self.result["threads"] = ["real-thread"]
+            self.run_cycle(require_coderabbit=False)
+            send.assert_called_once()
+            self.assertEqual(self.rules["claim"], "s")
+
+
+    def test_opt_out_checks_current_integrated_ci_in_lifecycle(self):
+        self.rules["parked"] = self.rules.pop("claim")
+        self.result.update(rabbit="failed", ci="pending", ci_pending=False)
+        self.row["checks_ok"] = False
+        pr = dict(state="open", mergeable=True, merge_state="unstable", base_sha="b"*40)
+        with patch("lifecycle.can_park", return_value=True), patch("lifecycle.snapshot", return_value=pr), \
+             patch("lifecycle.identity", return_value=True), patch("lifecycle.target_ci", return_value="passed") as ci:
+            self.run_cycle(require_coderabbit=False, merge_keys={KEY}, required_ci={"org/backend": ["verify"]})
+            self.assertEqual(evaluate(assemble(self.rows, self.policy))[KEY]["state"], "merge-ready")
+            self.row["checks_ok"] = True
+            ci.return_value = "pending"
+            self.run_cycle(require_coderabbit=False, merge_keys={KEY}, required_ci={"org/backend": ["verify"]})
+            self.assertEqual(evaluate(assemble(self.rows, self.policy))[KEY]["state"], "review")
+
+
+    def test_opt_out_does_not_mark_github_blocked_merge_ready(self):
+        self.result["rabbit"] = "pending"
+        self.pr_state["merge_state"] = "blocked"
+        with patch("lifecycle.can_park", return_value=False):
+            self.run_cycle(require_coderabbit=False)
+        self.assertEqual(evaluate(assemble(self.rows, self.policy))[KEY]["state"], "review")

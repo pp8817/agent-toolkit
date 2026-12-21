@@ -6,7 +6,7 @@ from urllib.parse import quote
 
 from dispatch import archived, can_park, check_workers, issue_ref, route, session_info, workspace_head_matches, workers, ao
 from engine import evaluate
-from feedback import inspect_pr
+from feedback import inspect_pr, rabbit_clear
 from github_read import collect
 
 
@@ -106,9 +106,9 @@ def ci_clear(result, integrated):
             and (integrated == "passed" or (integrated == "head" and result["ci"] == "passed")))
 
 
-def feedback_clear(result, draft, integrated):
+def feedback_clear(result, draft, integrated, require_coderabbit=True):
     return (ci_clear(result, integrated) and not result["threads"] and not result["changes_requested"]
-            and (draft or result["rabbit"] in ("passed", "limited")))
+            and (draft or rabbit_clear(result, require_coderabbit)))
 
 
 def finish(key, rules, row, digest, save):
@@ -136,6 +136,8 @@ def finish(key, rules, row, digest, save):
     rules["evidence"] = {"pr": event["number"], "head": event["head"], "base": event["base_sha"],
                          "merge": pr["merge_sha"], "tree": event["tree"], "review_ticket": event["review_ticket"],
                          "ci": event["ci"], "ci_sha": event["ci_sha"]}
+    if "require_coderabbit" in event:
+        rules["evidence"].update(require_coderabbit=event["require_coderabbit"], rabbit=event["rabbit"])
     rules["verified"] = digest(row, rules)
     event["completed"] = True
     save()
@@ -147,6 +149,7 @@ def cycle(config, rows, digest, assemble, save):
     if config.get("auto_merge") is not True:
         return False
     policy = config["items"]
+    require_coderabbit = config.get("require_coderabbit") is not False
     changed = False
     touched = set()
     for key, rules in policy.items():
@@ -185,7 +188,7 @@ def cycle(config, rows, digest, assemble, save):
             continue
         result = inspect_pr(repo, row["number"], row["head"], required, details=True)
         integrated = target_ci(repo, pr, required) if pr["mergeable"] is True else "pending"
-        if (not feedback_clear(result, pr["draft"], integrated) or not row.get("threads_clear")
+        if (not feedback_clear(result, pr["draft"], integrated, require_coderabbit) or not row.get("threads_clear")
                 or row.get("review_decision") == "CHANGES_REQUESTED"
                 or (not pr["draft"] and not row.get("review_clear"))):
             print("자동 병합 보류", key, "CI 또는 리뷰 대기", flush=True)
@@ -209,7 +212,7 @@ def cycle(config, rows, digest, assemble, save):
                 touched.add(repo)
             continue
         if pr["mergeable"] is not True or (pr["merge_state"] != "clean" and not
-                (pr["merge_state"] == "unstable" and result["rabbit"] == "limited")):
+                (pr["merge_state"] == "unstable" and (not require_coderabbit or result["rabbit"] == "limited"))):
             continue
         # 큐 등록이나 GitHub 자체 자동 병합은 승인된 동기 병합과 다른 수명 주기를 가진다.
         if (not direct_merge_allowed(repo, row["number"], row["head"])
@@ -227,12 +230,20 @@ def cycle(config, rows, digest, assemble, save):
         latest = collect(config["repos"], policy, config.get("workspace", {}).get("namespaces"))
         if (latest[key] != row or not resources_clear(key, latest, policy)
                 or evaluate(assemble(latest, policy), config["limit"])[key]["state"] not in ("review", "merge-ready")
-                or not assigned(key, rules, row) or not direct_merge_allowed(repo, row["number"], row["head"])
-                or snapshot(repo, row["number"]) != pr):
+                or not assigned(key, rules, row) or not direct_merge_allowed(repo, row["number"], row["head"])):
+            continue
+        if not require_coderabbit:
+            # 봇의 비통과 상태가 다른 검사 변화를 집계 상태에서 가릴 수 있다.
+            result = inspect_pr(repo, row["number"], row["head"], required, details=True)
+            integrated = target_ci(repo, pr, required)
+            if not feedback_clear(result, False, integrated, require_coderabbit):
+                continue
+        if snapshot(repo, row["number"]) != pr:
             continue
         rules["merge_attempt"] = {field: pr[field] for field in ("number", "head", "base", "base_sha", "branch")}
         rules["merge_attempt"].update(review_ticket=run["ticket"], ci=required, session=run["session"], tree=tree,
-                                      ci_sha=pr["merge_sha"] if integrated == "passed" else pr["head"])
+                                      ci_sha=pr["merge_sha"] if integrated == "passed" else pr["head"],
+                                      require_coderabbit=require_coderabbit, rabbit=result["rabbit"])
         save()  # 응답 유실 시 실제 원격 결과를 먼저 대조한다.
         touched.add(repo)
         command("pr", "merge", str(row["number"]), "--repo", repo, "--merge", "--match-head-commit", pr["head"])

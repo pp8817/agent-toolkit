@@ -169,7 +169,10 @@ def watch(path, sync, interval, duration):
                 rows = collect(config["repos"], policy, config.get("workspace", {}).get("namespaces"))
                 reconcile_workers(rows, policy, workers(policy, config.get("workspace", {}).get("project")), digest, config["limit"], lambda: save(path, config), required_ci=config.get("required_ci"),
                                   eligible=feedback_eligible(rows, policy, config["limit"]),
-                                  pause=config.get("board_pause") is True)
+                                  pause=config.get("board_pause") is True,
+                                  merge_keys={k for k, r in policy.items() if merge_enabled(config, r)}
+                                  if config.get("require_coderabbit") is False else (),
+                                  require_coderabbit=config.get("require_coderabbit") is not False)
                 save(path, config)
                 dispatch(path, config, rows)
                 if sync:
@@ -257,7 +260,9 @@ def main():
                                   eligible=feedback_eligible(rows, policy, config["limit"]),
                                   native=config.get("native_supervision") is True,
                                   pause=config.get("board_pause") is True,
-                                  merge_keys={k for k, r in policy.items() if merge_enabled(config, r)} if args.dispatch else ())
+                                  merge_keys={k for k, r in policy.items() if merge_enabled(config, r)}
+                                  if args.dispatch or config.get("require_coderabbit") is False else (),
+                                  require_coderabbit=config.get("require_coderabbit") is not False)
                 save(path, config)
                 if args.dispatch:
                     changed = merge_cycle(config, rows, digest, assemble, lambda: save(path, config))

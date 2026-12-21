@@ -32,7 +32,7 @@ class FeedbackTests(unittest.TestCase):
         self.reviews = [[]]
         self.threads = [page()]
 
-    def read(self):
+    def read(self, required=(), **kwargs):
         def fake(command, **kwargs):
             self.assertEqual(command[:4], ["gh", "api", "--paginate", "--slurp"])
             path = command[4].split("?")[0].split("/")[-1]
@@ -40,7 +40,7 @@ class FeedbackTests(unittest.TestCase):
                                "reviews": self.reviews, "comments": self.comments,
                                "graphql": self.threads}[path])
         with patch("feedback.subprocess.check_output", side_effect=fake):
-            return inspect_pr("org/backend", 1, SHA)
+            return inspect_pr("org/backend", 1, SHA, required, **kwargs)
 
     def test_pagination_and_latest(self):
         self.threads = [page(more=True, author=USER), page(thread_id="2")]
@@ -49,6 +49,7 @@ class FeedbackTests(unittest.TestCase):
         self.statuses.append([status("Rate limit exceeded")])
         self.assertEqual(self.read(), dict(ci="passed", rabbit="passed", threads=["2"],
                                            changes_requested=True))
+        self.assertEqual(self.read(details=True)["threads"], ["1", "2"])
         self.reviews.append([dict(user=USER, state="APPROVED")])
         self.assertFalse(self.read()["changes_requested"])
 
@@ -99,3 +100,32 @@ class FeedbackTests(unittest.TestCase):
         with patch("feedback.subprocess.check_output", side_effect=subprocess.TimeoutExpired("gh", 60)):
             with self.assertRaises(ValueError):
                 inspect_pr("org/backend", 1, SHA)
+
+
+    def test_non_rabbit_failure_with_same_name_is_ci(self):
+        for state, expected in (("failure", "failed"), ("pending", "pending")):
+            with self.subTest(state=state):
+                self.statuses = [[status("Other CI", state=state, creator=USER)]]
+                result = self.read(["ci"], details=True)
+                self.assertEqual(result["rabbit"], "pending")
+                self.assertEqual(result["ci"], expected)
+                self.assertEqual(result["ci_pending"], state == "pending")
+        self.statuses = [[]]
+        other = dict(self.run_ci, id=2, name="CodeRabbit", app=dict(slug="other-ci"), conclusion="failure")
+        self.runs = [dict(total_count=2, check_runs=[self.run_ci, other])]
+        self.assertEqual(self.read(["ci"])["ci"], "failed")
+        other.update(app=dict(slug="coderabbitai"))
+        self.assertEqual(self.read(["ci"])["ci"], "passed")
+        self.assertEqual(self.read(["ci"])["rabbit"], "failed")
+
+    def test_required_ci_and_actual_bot_review_survive_opt_out(self):
+        self.statuses = [[status("Review failed", state="failure")]]
+        self.reviews = [[dict(user=BOT, state="CHANGES_REQUESTED")]]
+        result = self.read(["ci", "missing"], details=True)
+        self.assertEqual(result["ci"], "pending")
+        self.assertEqual(result["rabbit"], "failed")
+        self.assertEqual(result["threads"], ["1"])
+        self.assertTrue(result["changes_requested"])
+        self.assertEqual(self.read(["ci"])["ci"], "passed")
+        self.reviews[0].append(dict(user=BOT, state="APPROVED"))
+        self.assertFalse(self.read(["ci"])["changes_requested"])

@@ -104,6 +104,90 @@ class AutoMergeTests(TestCase):
         self.run_cycle()
         self.command.assert_not_called()
 
+    def test_rabbit_required_by_default_and_explicit_opt_in(self):
+        for setting in (None, True, "false", 0):
+            for rabbit in ("pending", "skipped", "failed"):
+                with self.subTest(setting=setting, rabbit=rabbit):
+                    if setting is None:
+                        self.config.pop("require_coderabbit", None)
+                    else:
+                        self.config["require_coderabbit"] = setting
+                    self.result["rabbit"] = rabbit
+                    self.pr["merge_state"] = "unstable"
+                    self.run_cycle()
+        self.command.assert_not_called()
+
+    def test_opt_out_clean_and_unstable_normal_merge(self):
+        self.config["require_coderabbit"] = False
+        for state in ("clean", "unstable"):
+            for rabbit in ("pending", "skipped", "failed"):
+                with self.subTest(state=state, rabbit=rabbit):
+                    self.rules.pop("merge_attempt", None)
+                    self.pr.update(state="open", merged=False, merge_state=state)
+                    self.result["rabbit"] = rabbit
+                    self.command.reset_mock()
+                    self.command.side_effect = lambda *a: self.pr.update(self.final)
+                    self.assertTrue(self.run_cycle())
+                    self.command.assert_called_once_with("pr", "merge", "42", "--repo", "org/backend",
+                                                         "--merge", "--match-head-commit", HEAD)
+                    self.assertIs(self.rules["merge_attempt"]["require_coderabbit"], False)
+                    self.assertEqual(self.rules["merge_attempt"]["rabbit"], rabbit)
+
+    def test_opt_out_keeps_ci_review_and_branch_protection(self):
+        self.config["require_coderabbit"] = False
+        self.result["rabbit"] = "failed"
+        self.pr["merge_state"] = "unstable"
+        for field, value in (("ci", "failed"), ("ci", "pending"), ("ci_pending", True),
+                             ("threads", ["unresolved"]), ("changes_requested", True)):
+            with self.subTest(field=field, value=value):
+                original = self.result.copy()
+                self.result[field] = value
+                self.run_cycle()
+                self.result.clear()
+                self.result.update(original)
+        # 시험 병합만 성공해도 현재 HEAD에 진행 중인 검사가 있으면 대기한다.
+        self.target.return_value = "passed"
+        self.result.update(ci="pending", ci_pending=True)
+        self.run_cycle()
+        self.result.update(ci="passed", ci_pending=False)
+        self.target.return_value = "head"
+        for state in ("blocked", "behind", "dirty", "unknown", "has_hooks", "draft"):
+            self.pr["merge_state"] = state
+            self.run_cycle()
+        self.pr["merge_state"] = "unstable"
+        self.row.update(review_clear=False, review_decision="REVIEW_REQUIRED")
+        self.run_cycle()
+        self.row.update(review_clear=True, review_decision="APPROVED", threads_clear=False)
+        self.run_cycle()
+        self.command.assert_not_called()
+
+    def test_opt_out_rechecks_other_checks_and_reviews_while_rollup_unchanged(self):
+        self.config["require_coderabbit"] = False
+        self.result["rabbit"] = "failed"
+        self.pr["merge_state"] = "unstable"
+        self.row["checks_ok"] = False
+        for change in (dict(ci="failed"), dict(ci="pending", ci_pending=True),
+                       dict(threads=["new-thread"]), dict(changes_requested=True)):
+            with self.subTest(change=change):
+                self.inspect.side_effect = [self.result, self.result | change]
+                self.run_cycle()
+                self.command.assert_not_called()
+        self.inspect.side_effect = None
+        self.target.side_effect = ["head", "failed"]
+        self.run_cycle()
+        self.command.assert_not_called()
+
+    def test_opt_out_does_not_retry_rejected_protected_merge(self):
+        self.config["require_coderabbit"] = False
+        self.result["rabbit"] = "failed"
+        self.pr["merge_state"] = "unstable"
+        self.command.side_effect = subprocess.CalledProcessError(1, "gh")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.run_cycle()
+        self.run_cycle()
+        self.command.assert_called_once_with("pr", "merge", "42", "--repo", "org/backend",
+                                             "--merge", "--match-head-commit", HEAD)
+
     def test_unapproved_closing_issue(self):
         self.row['closing_issues'].append('org/backend#99')
         self.run_cycle()

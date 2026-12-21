@@ -136,3 +136,34 @@ class MergeTickRecovery(TestCase):
                 self.assertEqual(labels.call_count, 2)
                 self.assertEqual(project.call_count, 2)
                 command.assert_not_called()
+
+
+    def test_tick_and_dispatch_pass_explicit_coderabbit_policy(self):
+        key = "org/backend#7"
+        row = dict(key=key, title="test", body="scope", requires=[], closed=False, pr="open", head="a"*40,
+                   hold=False, checks_ok=True, labels=[], base="develop", branch="feat/7", number=42)
+        rules = dict(scope="scope", resources=["schema"], parked="s", run=dict(session="s", approval="approved"),
+                     merge_approval="approved", launch=dict(project="backend", base="develop", type="feat", publish="draft"))
+        config = dict(repos=["org/backend"], limit=4, auto_merge=True, items={key: rules})
+        from coordinator import save
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "policy.json"
+            for args in (["--tick"], ["--dispatch", "--sync"], ["--sync"]):
+                for setting in (False, True, "false", None):
+                    with self.subTest(args=args, setting=setting):
+                        config["require_coderabbit"] = setting
+                        if setting is None:
+                            config.pop("require_coderabbit")
+                        save(path, config)
+                        with patch("sys.argv", ["test", str(path), *args]), \
+                             patch("coordinator.collect", return_value={key: row}), patch("coordinator.workers", return_value={}), \
+                             patch("coordinator.reconcile_workers") as lifecycle, patch("coordinator.merge_cycle", return_value=False) as merge, \
+                             patch("coordinator.labels"), patch("coordinator.dispatch"):
+                            main()
+                            self.assertIs(lifecycle.call_args.kwargs["require_coderabbit"], setting is not False)
+                            if args == ["--sync"]:
+                                merge.assert_not_called()
+                                self.assertFalse(lifecycle.call_args.kwargs["followup"])
+                                self.assertEqual(bool(lifecycle.call_args.kwargs["merge_keys"]), setting is False)
+                            else:
+                                self.assertEqual(merge.call_args.args[0].get("require_coderabbit"), setting)

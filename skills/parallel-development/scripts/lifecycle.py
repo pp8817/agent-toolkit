@@ -4,8 +4,8 @@ import re
 import secrets
 
 from dispatch import ao, route, check_workers, review_prompt, can_park, archived, pause_worker, park_native_worker, resume_worker
-from feedback import inspect_pr
-from auto_merge import snapshot, identity, target_ci
+from feedback import inspect_pr, rabbit_clear
+from auto_merge import snapshot, identity, target_ci, ci_clear
 
 
 
@@ -66,7 +66,7 @@ def check_attention(key, rules, session, row):
     print("총괄 확인 필요", key, sid, "AO 채팅 또는 승인 대기", flush=True)
 
 
-def reconcile_workers(rows, policy, active, digest, limit, save, *, followup=True, required_ci=None, eligible=None, pause=False, native=False, merge_keys=()):
+def reconcile_workers(rows, policy, active, digest, limit, save, *, followup=True, required_ci=None, eligible=None, pause=False, native=False, merge_keys=(), require_coderabbit=True):
     """Board 세션을 유지하고 실행 중 또는 자동 반응 가능한 작업만 슬롯에 포함한다."""
     if type(limit) is not int or not 0 <= limit <= 4:
         raise ValueError("동시 실행 상한은 0부터 4까지")
@@ -132,20 +132,25 @@ def reconcile_workers(rows, policy, active, digest, limit, save, *, followup=Tru
         if session.get("activity") not in ("idle", "exited"):
             continue
         repo = key.split("#")[0]
-        result = inspect_pr(repo, number, head, (required_ci or {}).get(repo, ()))
+        result = inspect_pr(repo, number, head, (required_ci or {}).get(repo, ()),
+                            details=require_coderabbit is False)
         reviewed = (rules.get("reviewed") == digest(row, rules) and
                     run.get("review_ticket") == run["ticket"] and run.get("review_number") == number) or receipt(sid, run["ticket"], number, head)
         conflict = False
+        integrated = None
         target_failed = False
-        if (key in merge_keys and rules["launch"].get("followup")
-                and (rules.get("parked") or run.get("resume_needs_check"))):
+        integration_followup = (followup and key in merge_keys and rules["launch"].get("followup")
+                                and (rules.get("parked") or run.get("resume_needs_check")))
+        if integration_followup or require_coderabbit is False:
             pr = snapshot(repo, number)
             if not identity(pr, repo, row) or pr["state"] != "open":
                 continue
-            conflict = pr["mergeable"] is False and pr["merge_state"] == "dirty"
             required = (required_ci or {}).get(repo)
-            if pr["mergeable"] is True and required:
-                target_failed = target_ci(repo, pr, required) == "failed"
+            if key in merge_keys and pr["mergeable"] is True and required:
+                integrated = target_ci(repo, pr, required)
+            if integration_followup:
+                conflict = pr["mergeable"] is False and pr["merge_state"] == "dirty"
+                target_failed = integrated == "failed"
         actionable = (conflict or target_failed or result["ci"] == "failed" or bool(result["threads"]) or
                       result["changes_requested"] or row.get("unresolved_threads", False))
         if run.get("resume_needs_check") and (not native or pause):
@@ -225,11 +230,15 @@ def reconcile_workers(rows, policy, active, digest, limit, save, *, followup=Tru
         run["review_number"] = number
         rules["feedback"] = {"head": head, **result}
         row["worker_idle"] = True
-        row["feedback_ok"] = (result["rabbit"] in ("passed", "limited")
-                              and result["ci"] == "passed")
-        if result["rabbit"] == "limited":
+        ci_ok = result["ci"] == "passed"
+        if require_coderabbit is False:
+            if integrated is not None:
+                ci_ok = ci_clear(result, integrated)
+            ci_ok = ci_ok and pr["mergeable"] is True and pr["merge_state"] in ("clean", "unstable")
+        row["feedback_ok"] = rabbit_clear(result, require_coderabbit) and ci_ok
+        if require_coderabbit is False or result["rabbit"] == "limited":
             # 기존 CI 실패와 실제 미해결 리뷰는 별도의 차단 조건으로 남는다.
-            row["checks_ok"] = result["ci"] == "passed"
+            row["checks_ok"] = ci_ok
         if result["threads"] or result["changes_requested"]:
             row["review_clear"] = False
         if (not native or pause) and rules.get("claim") and not rules.get("hold"):

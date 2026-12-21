@@ -30,7 +30,7 @@ def _rows(path):
         yield from page
 
 
-def _threads(repo, number, sha):
+def _threads(repo, number, sha, *, all_threads=False):
     owner, name = repo.split("/")
     pages = _pages("graphql", "-f", "query="+THREADS, "-f", "owner="+owner,
                    "-f", "name="+name, "-F", f"number={number}")
@@ -45,7 +45,7 @@ def _threads(repo, number, sha):
             seen.add(thread["id"])
             if thread["isResolved"] is False:
                 author = thread["comments"]["nodes"][0]["author"] or {}
-                if author.get("__typename") == "Bot" and author["login"] in (BOT, "coderabbitai"):
+                if all_threads or (author.get("__typename") == "Bot" and author["login"] in (BOT, "coderabbitai")):
                     open_ids.append(thread["id"])
     if len(seen) != page["totalCount"]:
         raise ValueError("리뷰 누락")
@@ -63,11 +63,16 @@ def _result(states):
     return "pending"
 
 
+def rabbit_clear(result, require_coderabbit=True):
+    return require_coderabbit is False or result["rabbit"] in ("passed", "limited")
+
+
 def _record(ci, rabbit, trusted, name, state, message):
     if not trusted:
         if name.lower() in ("coderabbit", "coderabbitai"):
             rabbit.append("pending")
-        elif state not in ("neutral", "skipped"):
+        # 이름만 같은 검사는 CodeRabbit 응답으로 신뢰하지 않으며 일반 CI에 포함한다.
+        if state not in ("neutral", "skipped"):
             ci.append({"success": "passed", "pending": "pending"}.get(state, "failed"))
     elif state == "pending":
         rabbit.append("pending")
@@ -113,7 +118,7 @@ def _inspect(repo, number, sha, required_checks, thread_head=None, details=False
     opinions = {}
     for review in _rows(f"{base}/pulls/{number}/reviews"):
         user = review["user"] or {}
-        if user.get("type") != "Bot" and review["state"] in ("CHANGES_REQUESTED", "APPROVED"):
+        if review["state"] in ("CHANGES_REQUESTED", "APPROVED"):
             opinions[user["login"]] = review["state"]
 
     if not rabbit or set(rabbit) == {"skipped"}:
@@ -130,7 +135,7 @@ def _inspect(repo, number, sha, required_checks, thread_head=None, details=False
     ci_details = {"ci_observed": bool(ci), "ci_pending": "pending" in ci}
     if not successful_checks or not set(required_checks).issubset(successful_checks):
         ci.append("pending")
-    result = dict(ci=_result(ci), rabbit=_result(rabbit), threads=_threads(repo, number, thread_head or sha),
+    result = dict(ci=_result(ci), rabbit=_result(rabbit), threads=_threads(repo, number, thread_head or sha, all_threads=details),
                   changes_requested="CHANGES_REQUESTED" in opinions.values())
     if details:
         result.update(ci_details)
