@@ -1,7 +1,10 @@
 # 상태 라벨이 권한을 만들지 않고 재시도와 동시 배정이 제한되는지 검사한다.
+import json
+import tempfile
+from pathlib import Path
 from unittest import TestCase
 from unittest.mock import patch
-from coordinator import assemble, digest, labels, reserve
+from coordinator import assemble, digest, labels, main, reserve
 from engine import evaluate
 
 
@@ -55,3 +58,35 @@ class Reservation(TestCase):
                 labels("org/repo#7", ["chore", "agent:ready"], "review")
             self.assertEqual(run.call_count, 2)
             self.assertNotIn("chore", str(run.call_args_list))
+
+class ProjectMode(TestCase):
+    def test_project_only_without_queue(self):
+        with tempfile.TemporaryDirectory() as td:
+            config_path = Path(td) / "policy.json"
+            config = {"repos": ["team/backend"], "project": {"owner": "team", "number": 1, "reverse_sync_disabled": True}}
+            config_path.write_text(json.dumps(config))
+            with patch("sys.argv", ["coordinator.py", str(config_path), "--project-sync", "team/backend#7", "--dry-run"]), \
+                    patch("coordinator.collect") as collect, patch("coordinator.reconcile") as reconcile:
+                main()
+                collect.assert_not_called()
+                reconcile.assert_called_once_with(config, ["team/backend#7"], dry_run=True)
+
+    def test_sync_labels_then_project_and_regular_read(self):
+        key = "team/backend#7"
+        row = dict(key=key, body="task", title="task", requires=[], closed=False, pr="none", head="",
+                   hold=False, checks_ok=False, labels=[])
+        config = {"repos": ["team/backend"], "limit": 2, "items": {key: {}},
+                  "project": {"owner": "team", "number": 1, "reverse_sync_disabled": True}}
+        with tempfile.TemporaryDirectory() as td:
+            config_path = Path(td) / "policy.json"
+            config_path.write_text(json.dumps(config))
+            calls = []
+            with patch("coordinator.collect", return_value={key: row}), \
+                    patch("coordinator.labels", side_effect=lambda *a: calls.append("labels")), \
+                    patch("coordinator.reconcile", side_effect=lambda *a: calls.append("project")):
+                with patch("sys.argv", ["coordinator.py", str(config_path)]):
+                    main()
+                self.assertEqual(calls, [])
+                with patch("sys.argv", ["coordinator.py", str(config_path), "--sync"]):
+                    main()
+                self.assertEqual(calls, ["labels", "project"])

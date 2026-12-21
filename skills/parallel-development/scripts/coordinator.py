@@ -13,6 +13,7 @@ from urllib.parse import quote
 
 from engine import evaluate
 from github_read import collect
+from project_sync import reconcile
 
 LABELS = {"agent:" + s for s in ("ready", "backlog", "working", "review", "merge-ready", "blocked", "done")}
 
@@ -84,16 +85,25 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("policy", type=Path)
     parser.add_argument("--sync", action="store_true", help="승인된 저장소에 상태 라벨 반영")
+    parser.add_argument("--project-sync", nargs="*", help="Project에 지정 이슈 또는 설정된 저장소 전체를 동기화")
+    parser.add_argument("--dry-run", action="store_true", help="Project 동기화 예정 변경만 확인")
     parser.add_argument("--claim", nargs="+", help="지정한 승인 이슈 중 배정 가능한 작업을 로컬 예약")
     parser.add_argument("--failed", help="실패한 예약 한 건을 해제하고 실패 누적")
     parser.add_argument("--release", help="종료가 확인된 예약 해제")
     args = parser.parse_args()
     if sum(bool(x) for x in (args.claim, args.release, args.failed)) > 1:
         parser.error("한 번에 한 종류의 예약 변경만 허용합니다.")
+    if args.project_sync is not None and any((args.sync, args.claim, args.failed, args.release)):
+        parser.error("Project 전용 동기화는 예약 또는 라벨 변경과 따로 실행하세요.")
+    if args.dry_run and args.project_sync is None:
+        parser.error("--dry-run은 --project-sync와 함께 사용하세요.")
     path = args.policy.resolve()
     with path.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         config = json.loads(path.read_text())
+        if args.project_sync is not None:
+            reconcile(config, args.project_sync, dry_run=args.dry_run)
+            return
         policy = config["items"]
         if not policy or not all(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]*/[A-Za-z0-9_][A-Za-z0-9._-]*#[1-9][0-9]*", k) for k in policy):
             raise ValueError("이슈 키 확인 필요")
@@ -129,6 +139,8 @@ def main():
             print(key, outcome["state"], outcome["reason"], digest(rows[key], policy[key]), rows[key]["head"], flush=True)
             if args.sync:
                 labels(key, rows[key]["labels"], outcome["state"])
+        if args.sync and config.get("project") is not None:
+            reconcile(config)
 
 
 if __name__ == "__main__":
