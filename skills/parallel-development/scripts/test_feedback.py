@@ -1,0 +1,101 @@
+# GitHub 모의 응답으로 현재 커밋과 봇 신원 및 차단 조건을 검증한다.
+import json
+import subprocess
+import unittest
+from unittest.mock import patch
+
+from feedback import inspect_pr
+
+SHA, OLD = "a" * 40, "b" * 40
+BOT = dict(login="coderabbitai[bot]", type="Bot")
+USER = dict(login="reviewer", type="User")
+
+
+def status(message, state="success", creator=BOT, context="CodeRabbit"):
+    return dict(description=message, state=state, creator=creator, context=context)
+
+
+def page(head=SHA, more=False, thread_id="1", author=BOT, resolved=False):
+    author = {"__typename": author["type"], "login": author["login"].removesuffix("[bot]")}
+    thread = dict(id=thread_id, isResolved=resolved, comments=dict(nodes=[dict(author=author)]))
+    threads = dict(nodes=[thread], totalCount=1, pageInfo=dict(hasNextPage=more))
+    return dict(data=dict(repository=dict(pullRequest=dict(headRefOid=head, reviewThreads=threads))))
+
+
+class FeedbackTests(unittest.TestCase):
+    def setUp(self):
+        self.run_ci = dict(id=1, head_sha=SHA, name="ci", status="completed", conclusion="success",
+                           app=dict(slug="github-actions"), output={})
+        self.runs = [dict(total_count=1, check_runs=[self.run_ci])]
+        self.statuses = [[status("Review completed")]]
+        self.comments = [[]]
+        self.reviews = [[]]
+        self.threads = [page()]
+
+    def read(self):
+        def fake(command, **kwargs):
+            self.assertEqual(command[:4], ["gh", "api", "--paginate", "--slurp"])
+            path = command[4].split("?")[0].split("/")[-1]
+            return json.dumps({"check-runs": self.runs, "statuses": self.statuses,
+                               "reviews": self.reviews, "comments": self.comments,
+                               "graphql": self.threads}[path])
+        with patch("feedback.subprocess.check_output", side_effect=fake):
+            return inspect_pr("org/backend", 1, SHA)
+
+    def test_pagination_and_latest(self):
+        self.threads = [page(more=True, author=USER), page(thread_id="2")]
+        self.threads[1]["data"]["repository"]["pullRequest"]["reviewThreads"]["totalCount"] = 2
+        self.reviews = [[dict(user=USER, state="CHANGES_REQUESTED")]]
+        self.statuses.append([status("Rate limit exceeded")])
+        self.assertEqual(self.read(), dict(ci="passed", rabbit="passed", threads=["2"],
+                                           changes_requested=True))
+        self.reviews.append([dict(user=USER, state="APPROVED")])
+        self.assertFalse(self.read()["changes_requested"])
+
+    def test_ci_requires_success(self):
+        for result, expected in [("skipped", "pending"), ("neutral", "pending"),
+                                 ("failure", "failed"), ("cancelled", "failed")]:
+            self.run_ci["conclusion"] = result
+            self.assertEqual(self.read()["ci"], expected)
+        self.run_ci["conclusion"] = "success"
+        self.statuses.append([status("test", "pending", USER, "test")])
+        self.assertEqual(self.read()["ci"], "pending")
+
+    def test_limit_and_skip(self):
+        self.statuses = [[status("Rate limit exceeded")]]
+        self.assertEqual(self.read()["rabbit"], "limited")
+        self.statuses = [[status("Review skipped")]]
+        for user, sha in [(BOT, OLD), (USER, SHA), (BOT, ""), (BOT, SHA+" "+OLD)]:
+            self.comments = [[dict(user=user, body="Rate limit exceeded "+sha)]]
+            self.assertEqual(self.read()["rabbit"], "pending")
+        self.comments = [[dict(user=BOT, body="Rate limit exceeded "+SHA)]]
+        self.assertEqual(self.read()["rabbit"], "limited")
+        self.statuses = [[status("Rate limit exceeded", creator=USER)]]
+        self.assertEqual(self.read()["rabbit"], "pending")
+
+    def test_app_and_multiple_check_pages(self):
+        self.statuses = [[]]
+        self.runs[0]["total_count"] = 2
+        run = dict(self.run_ci, id=2, app=dict(slug="coderabbitai"),
+                   output=dict(title="Rate limit exceeded"), conclusion="neutral")
+        self.runs.append(dict(total_count=2, check_runs=[run]))
+        self.assertEqual(self.read()["rabbit"], "limited")
+        run["status"] = "in_progress"
+        self.assertEqual(self.read()["rabbit"], "pending")
+        run.update(status="completed", conclusion="failure", output={})
+        self.assertEqual(self.read()["rabbit"], "failed")
+        self.runs.pop()
+        with self.assertRaises(ValueError):
+            self.read()
+
+    def test_reject_stale_or_incomplete(self):
+        self.threads = [page(OLD)]
+        with self.assertRaises(ValueError):
+            self.read()
+        self.threads = [page()]
+        self.run_ci["head_sha"] = OLD
+        with self.assertRaises(ValueError):
+            self.read()
+        with patch("feedback.subprocess.check_output", side_effect=subprocess.TimeoutExpired("gh", 60)):
+            with self.assertRaises(ValueError):
+                inspect_pr("org/backend", 1, SHA)

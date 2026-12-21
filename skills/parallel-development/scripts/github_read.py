@@ -8,7 +8,7 @@ PR_QUERY = """
 defaultBranchRef{name}
 pullRequests(first:50, after:$after, orderBy:{field:UPDATED_AT,direction:DESC}){
  pageInfo{hasNextPage endCursor}
- nodes{state isDraft reviewDecision
+ nodes{number state isDraft reviewDecision
  reviewThreads(first:50){totalCount nodes{isResolved}} headRefName headRefOid baseRefName headRepository{nameWithOwner}
  closingIssuesReferences(first:50){totalCount nodes{repository{nameWithOwner} number}}
  commits(last:1){nodes{commit{oid statusCheckRollup{state}}}}}}
@@ -116,6 +116,7 @@ def collect(repos, targets):
         pr, valid = found[0]
         state = pr["state"].lower()
         row["pr"] = "draft" if state == "open" and pr["isDraft"] else state
+        row.update(number=pr.get("number"), branch=pr["headRefName"], base=pr["baseRefName"])
         row["head"] = pr["headRefOid"] or ""
         row["hold"] |= len(found) != 1 or not valid or not row["head"]
         threads = pr["reviewThreads"]

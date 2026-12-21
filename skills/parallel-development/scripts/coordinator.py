@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 from pathlib import Path
 import subprocess
 import tempfile
@@ -14,6 +15,7 @@ from urllib.parse import quote
 from dispatch import check_workers, preflight, spawn, workers
 from engine import evaluate
 from github_read import collect
+from lifecycle import reconcile_workers
 from project_sync import reconcile
 
 LABELS = {"agent:" + s for s in ("ready", "backlog", "working", "review", "merge-ready", "blocked", "done")}
@@ -34,14 +36,15 @@ def assemble(rows, policy, requested=None):
         approved = (rules.get("approval") == digest(r, rules) and bool(rules.get("scope"))
                     and (requested is None or key in requested))
         active = bool(rules.get("claim"))
-        prepared = bool(rules.get("prepared"))
+        prepared = bool(rules.get("prepared") or rules.get("parked"))
         evidence = bool(rules.get("evidence") and rules.get("verified") == digest(r, rules))
         items[key] = dict(
             requires=r["requires"], closed=r["closed"], pr=r["pr"],
             checks_ok=r["checks_ok"], review_ok=bool(r["head"] and r.get("review_clear")
+                                                and (not rules.get("run") or r.get("feedback_ok"))
                                                 and rules.get("reviewed") == digest(r, rules)),
             done=evidence and r["closed"] and r["pr"] in ("none", "merged") and not r["hold"],
-            approved=approved, active=active, prepared=prepared, failures=rules.get("failures", 0),
+            approved=approved, active=active and not r.get("worker_idle"), occupied=active, prepared=prepared, failures=rules.get("failures", 0),
             hold=bool(rules.get("pending") or r["hold"] or rules.get("hold") or (approved and not resources)),
             conflicts=resources or (None if active or prepared or r["pr"] in ("open","draft") else []))
     return items
@@ -105,13 +108,17 @@ def dispatch(path, config, rows):
             raise ValueError("이전 실행 결과 확인 필요")
         rules["claim"] = "reserved"
         rules["pending"] = True
-        rules.pop("approval")
+        approval = rules.pop("approval")
+        if rules["launch"]["publish"] == "draft":
+            rules["run"] = {"approval": approval, "ticket": secrets.token_hex(16)}
         save(path, config)
         try:
             sid = spawn(key, rules, sha)
             if sid in active or any(r.get("claim") == sid for r in policy.values()):
                 raise ValueError("기존 세션 ID 재사용")
             rules["claim"] = sid
+            if "run" in rules:
+                rules["run"]["session"] = sid
             after = workers()
             if sid not in after:
                 raise ValueError("신규 작업자 조회 실패")
@@ -123,12 +130,52 @@ def dispatch(path, config, rows):
         print("배정 완료", key, sid, sha, flush=True)
 
 
+def feedback_eligible(rows, policy, limit):
+    return {key for key, result in evaluate(assemble(rows, policy), limit).items()
+            if result["state"] in ("review", "merge-ready")}
+
+
+def watch(path, sync, interval, duration):
+    """한 번 승인된 큐를 일반 프로세스로 조정한다. 반복 호출 사이에 정책 잠금을 해제한다."""
+    deadline = time.monotonic() + duration
+    with path.with_suffix(".watch.lock").open("a") as watch_lock:
+        fcntl.flock(watch_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        while True:
+            with path.with_suffix(".lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                config = json.loads(path.read_text())
+                policy = config["items"]
+                if not any(r.get("approval") or r.get("run") and
+                           (r.get("claim") or r.get("parked")) for r in policy.values()):
+                    break
+                rows = collect(config["repos"], policy)
+                reconcile_workers(rows, policy, workers(), digest, config["limit"], lambda: save(path, config), required_ci=config.get("required_ci"),
+                                  eligible=feedback_eligible(rows, policy, config["limit"]))
+                save(path, config)
+                dispatch(path, config, rows)
+                if sync:
+                    result = evaluate(assemble(rows, policy), config["limit"])
+                    changed = []
+                    for key, outcome in result.items():
+                        if set(rows[key]["labels"]) & LABELS != {"agent:"+outcome["state"]}:
+                            labels(key, rows[key]["labels"], outcome["state"])
+                            changed.append(key)
+                    if changed and config.get("project") is not None:
+                        reconcile(config, changed)
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(min(interval, max(0, deadline-time.monotonic())))
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("policy", type=Path)
     parser.add_argument("--sync", action="store_true", help="승인된 저장소에 상태 라벨 반영")
     parser.add_argument("--project-sync", nargs="*", help="Project에 지정 이슈 또는 설정된 저장소 전체를 동기화")
     parser.add_argument("--dry-run", action="store_true", help="Project 동기화 예정 변경만 확인")
+    parser.add_argument("--watch", action="store_true", help="승인된 큐를 백그라운드에서 계속 조정")
+    parser.add_argument("--interval", type=int, default=120, help="자동 조정 주기(초)")
+    parser.add_argument("--duration", type=int, default=8*3600, help="자동 조정 최대 실행 시간(초)")
     parser.add_argument("--dispatch", action="store_true", help="승인된 자동 배정 대상만 한 번 실행")
     parser.add_argument("--preflight", nargs="+", help="실행 없이 지정한 AO 프로젝트와 브랜치 검사")
     parser.add_argument("--claim", nargs="+", help="지정한 승인 이슈 중 배정 가능한 작업을 로컬 예약")
@@ -137,15 +184,20 @@ def main():
     args = parser.parse_args()
     if args.preflight and args.sync:
         parser.error("사전 확인은 상태 변경과 별도로 실행하세요.")
-    if sum(bool(x) for x in (args.claim, args.release, args.failed, args.dispatch, args.preflight)) > 1:
+    if sum(bool(x) for x in (args.claim, args.release, args.failed, args.dispatch, args.watch, args.preflight)) > 1:
         parser.error("한 번에 한 종류의 예약 변경만 허용합니다.")
-    if args.project_sync is not None and any((args.sync, args.claim, args.failed, args.release, args.dispatch, args.preflight)):
+    if args.project_sync is not None and any((args.sync, args.claim, args.failed, args.release, args.dispatch, args.watch, args.preflight)):
         parser.error("Project 전용 동기화는 예약 또는 라벨 변경과 따로 실행하세요.")
     if args.dry_run and args.project_sync is None:
         parser.error("--dry-run은 --project-sync와 함께 사용하세요.")
     path = args.policy.resolve()
-    if args.dispatch and (path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077):
+    if (args.dispatch or args.watch) and (path.stat().st_uid != os.getuid() or path.stat().st_mode & 0o077):
         parser.error("자동 배정은 본인 전용 정책 파일에서만 실행하세요.")
+    if args.watch:
+        if args.interval < 60 or args.duration < 1:
+            parser.error("--interval은 60초 이상, --duration은 양수여야 합니다.")
+        watch(path, args.sync, args.interval, args.duration)
+        return
     with path.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         config = json.loads(path.read_text())
@@ -162,9 +214,13 @@ def main():
             for key in args.preflight:
                 print("대상 확인", key, preflight(key, policy[key]))
         dispatch_error = None
-        if args.dispatch:
+        if args.dispatch or args.sync and any(r.get("run") for r in policy.values()):
             try:
-                dispatch(path, config, rows)
+                reconcile_workers(rows, policy, workers(), digest, config["limit"], lambda: save(path, config), followup=args.dispatch, required_ci=config.get("required_ci"),
+                                  eligible=feedback_eligible(rows, policy, config["limit"]))
+                save(path, config)
+                if args.dispatch:
+                    dispatch(path, config, rows)
             except Exception as error:
                 if not args.sync:
                     raise
@@ -175,7 +231,7 @@ def main():
         if args.claim or key:
             active = workers()
             check_workers(policy, active)
-            if key and policy[key].get("claim") in active:
+            if key and (policy[key].get("claim") or policy[key].get("parked")) in active:
                 raise ValueError("실행 중인 AO 세션은 먼저 종료하세요.")
         if args.claim:
             chosen = reserve(rows, policy, list(dict.fromkeys(args.claim)), limit, "reserved")
@@ -184,7 +240,7 @@ def main():
             print("예약", chosen)
         if key:
             entry = policy[key]
-            if not entry.pop("claim", None):
+            if not (entry.pop("claim", None) or entry.pop("parked", None)):
                 raise ValueError("예약되지 않은 작업입니다.")
             entry.pop("pending", None)
             if args.failed:

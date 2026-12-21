@@ -37,23 +37,23 @@ def _classify(row):
     return _state("ready", "실행 상한으로 대기")
 
 
-def evaluate(items, limit=2):
+def evaluate(items, limit=4):
     """전체 스냅샷을 입력 순서로 배정한다. 실제 실행 직전에 잠금 안에서 재평가한다."""
-    if type(limit) is not int or limit < 0:
-        raise ValueError("동시 실행 상한은 0 이상의 정수여야 합니다.")
+    if type(limit) is not int or not 0 <= limit <= 4:
+        raise ValueError("동시 실행 상한은 0부터 4까지의 정수여야 합니다.")
     results, locks, pending = {}, {}, {}
     unknown = []
     slots = limit
     for key, row in items.items():
         if not isinstance(row, dict):
             row = {}
-        if (type(row.get("active")) is not bool or row.get("pr") not in PRS
+        if (type(row.get("active")) is not bool or type(row.get("occupied", row.get("active"))) is not bool or row.get("pr") not in PRS
                 or not _names(row.get("conflicts"))):
             unknown.append(key)
             results[key] = _state("blocked", "실행, PR 또는 자원 점유 정보 불명")
             continue
-        slots -= int(row["active"])
-        if row["active"] or row.get("prepared") or row["pr"] in ("draft", "open"):
+        slots -= int(row.get("occupied", row["active"]))
+        if row.get("occupied", row["active"]) or row.get("prepared") or row["pr"] in ("draft", "open"):
             for resource in row["conflicts"]:
                 locks.setdefault(resource, key)
         if (any(type(row.get(flag)) is not bool for flag in FLAGS)
