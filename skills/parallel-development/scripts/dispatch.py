@@ -36,7 +36,16 @@ def route(key, rules):
             or (spec.get("followup") and spec["publish"] != "draft")
             or not isinstance(rules["scope"], str) or not rules["scope"].strip()):
         raise ValueError(f"{key} 실행 범위 또는 대상 확인 필요")
-    return repo, number, project, base, f"{kind}/{number}"
+    namespace = spec.get("namespace")
+    if namespace is not None and (not isinstance(namespace, str)
+                                  or not re.fullmatch(r"[a-z][a-z0-9-]*", namespace)):
+        raise ValueError(f"{key} 브랜치 저장소 접두사 확인 필요")
+    suffix = number if namespace is None else f"{namespace}-{number}"
+    return repo, number, project, base, f"{kind}/{suffix}"
+
+
+def issue_ref(key, rules):
+    return key if rules["launch"].get("namespace") else key.split("#")[1]
 
 
 def session_info(sid):
@@ -47,9 +56,11 @@ def archived(key, rules, sid, pr_number):
     _, number, project, _, branch = route(key, rules)
     session = session_info(sid)
     return (session.get("id") == sid and session.get("projectId") == project
-            and session.get("issueId") == number and session.get("branch") == branch
+            and session.get("issueId") == issue_ref(key, rules) and session.get("branch") == branch
             and session.get("isTerminated") is True and session.get("status") == "merged"
             and any(pr.get("number") == pr_number and pr.get("state") == "merged"
+                    and (not rules["launch"].get("namespace") or
+                         pr.get("url") == f"https://github.com/{key.split('#')[0]}/pull/{pr_number}")
                     for pr in session.get("prs", [])))
 
 
@@ -111,12 +122,14 @@ def check_workers(policy, active, park_check=None):
         if "launch" in policy[key]:
             _, number, project, _, branch = route(key, policy[key])
             if (session["projectId"], session["issueId"], session["branch"], session["harness"]) != (
-                    project, number, branch, "codex"):
+                    project, issue_ref(key, policy[key]), branch, "codex"):
                 raise ValueError(f"{key} AO 배정 정보 불일치")
 
 
 def preflight(key, rules):
     repo, number, project, base, branch = route(key, rules)
+    if rules["launch"].get("namespace"):
+        return workspace_preflight(key, rules)
     info = ao("project", "get", project)["project"]
     root = Path(info["path"])
     if (info["id"] != project or info["kind"] != "single_repo" or info["defaultBranch"] != base
@@ -143,6 +156,57 @@ def preflight(key, rules):
     return sha
 
 
+def workspace_preflight(key, rules):
+    repo, number, project, base, branch = route(key, rules)
+    info = ao("call", "project.get", "--input", json.dumps({"id": project}))["project"]
+    if (info.get("id") != project or info.get("kind") != "workspace"
+            or info.get("config", {}).get("trackerIntake", {}).get("enabled")):
+        raise ValueError(f"{key} Workspace 또는 자동 수집 설정 확인 필요")
+    root = Path(info["path"])
+    if not root.is_absolute():
+        raise ValueError("Workspace 루트 경로 확인 필요")
+    host = "github.com"
+
+    def git(path, *args):
+        return subprocess.check_output(["git", "-C", str(path), *args], timeout=45, text=True).strip()
+
+    def matches_repo(url):
+        return url in {prefix + repo + suffix for prefix in (f"git@{host}:", f"https://{host}/")
+                       for suffix in ("", ".git")}
+
+    members = info.get("workspaceRepos", [])
+    targets = [r for r in members if matches_repo(r.get("repo"))]
+    if len(targets) != 1 or targets[0].get("name") != repo.split("/")[1]:
+        raise ValueError(f"{key} Workspace 저장소 등록 정보 불일치")
+    paths = [Path(r["sourcePath"]) for r in members]
+    if len(set(paths)) != len(paths) or not all(path.is_absolute() for path in paths):
+        raise ValueError("Workspace 자식 저장소 경로 불일치")
+    target = Path(targets[0]["sourcePath"])
+    if any(not matches_repo(git(target, "remote", "get-url", *flags, "--all", "origin"))
+           for flags in ((), ("--push",))):
+        raise ValueError(f"{key} 대상 저장소 원격 불일치")
+    ref = "refs/heads/" + branch
+    if ref in git(root, "for-each-ref", "--format=%(refname)", "refs/heads").splitlines():
+        raise ValueError(f"{key} Workspace 루트 브랜치 충돌")
+    sha = None
+    for member in paths:
+        remotes = dict(line.split()[::-1] for line in git(member, "ls-remote", "--heads", "origin").splitlines())
+        locals_ = set(git(member, "for-each-ref", "--format=%(refname)", "refs/heads").splitlines())
+        if ref in remotes or ref in locals_:
+            raise ValueError(f"{key} Workspace 공통 브랜치 충돌")
+        if member == target:
+            namespace = rules["launch"]["namespace"]
+            same_issue = r"refs/heads/[a-z][a-z0-9-]*/(?:" + re.escape(namespace) + "-)?" + number
+            if any(re.fullmatch(same_issue, existing) for existing in (*remotes, *locals_)):
+                raise ValueError(f"{key} 대상 저장소에 같은 이슈 브랜치가 이미 있음")
+            sha = remotes.get("refs/heads/" + base)
+            if (not sha or git(target, "symbolic-ref", "refs/remotes/origin/HEAD") != "refs/remotes/origin/" + base
+                    or any(git(target, "rev-parse", prefix + base) != sha
+                           for prefix in ("refs/heads/", "refs/remotes/origin/"))):
+                raise ValueError(f"{key} 대상 저장소 {base} 최신 상태 확인 필요")
+    return sha
+
+
 WORKER_GUIDE = "AGENTS.md와 ~/.codex/skills/parallel-development/references/worker.md를 먼저 읽고 적용한다."
 
 
@@ -158,15 +222,19 @@ def spawn(key, rules, sha):
     _, number, project, base, branch = route(key, rules)
     ceiling = ("커밋까지. 푸시와 PR 생성 금지." if rules["launch"]["publish"] == "local"
                else f"{base} 대상 초안 PR 한 건까지. " + review_prompt(rules))
+    target = key.split("#")[0].split("/")[1]
+    workspace = bool(rules["launch"].get("namespace"))
+    guide = WORKER_GUIDE if not workspace else WORKER_GUIDE.replace("AGENTS.md", target+"/AGENTS.md", 1)
     prompt = (
         f"{key} | {branch} | 시작 HEAD {sha}\n"
-        f"담당 범위와 특수 조건: {rules['scope']}\n"
+        f"담당 범위와 특수 조건: {'Workspace 대상 저장소 '+target+'만 작업. ' if workspace else ''}{rules['scope']}\n"
         f"공유 자원: {', '.join(rules['resources'])}\n"
         f"게시 상한: {ceiling}\n"
-        f"{WORKER_GUIDE}"
+        f"{guide}"
     )
+    base_args = () if workspace else ("--base", base)
     session = ao("spawn", "--project", project, "--kind", "worker", "--harness", "codex",
-                 "--permission", "default", "--base", base, "--branch", branch, "--issue", number,
+                 "--permission", "default", *base_args, "--branch", branch, "--issue", issue_ref(key, rules),
                  "--name", key, "--prompt", prompt)["session"]
     sid = session["id"]
     if not isinstance(sid, str) or not sid or sid == "reserved" or session["provisionState"] != "ready":

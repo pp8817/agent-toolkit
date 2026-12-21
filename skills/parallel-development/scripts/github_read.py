@@ -30,7 +30,7 @@ def _key(node):
     return node["repository"]["nameWithOwner"] + "#" + str(node["number"])
 
 
-def _read_repo(repo, targets, matches, rows):
+def _read_repo(repo, targets, matches, rows, namespace=None):
     owner, name = repo.split("/")
     prefix = repo + "#"
     wanted = {key for key in targets if key.startswith(prefix)}
@@ -80,7 +80,8 @@ def _read_repo(repo, targets, matches, rows):
             if linked["totalCount"] != len(linked["nodes"]):
                 raise ValueError("연결 이슈 목록이 잘렸습니다.")
             keys = {_key(node) for node in linked["nodes"]}
-            branch = re.fullmatch(r"[a-z][a-z0-9-]*/([1-9]\d*)", pr["headRefName"])
+            suffix = rf"(?:{re.escape(namespace)}-)?" if namespace else ""
+            branch = re.fullmatch(r"[a-z][a-z0-9-]*/" + suffix + r"([1-9]\d*)", pr["headRefName"])
             same = (pr["headRepository"] or {}).get("nameWithOwner") == repo
             if branch and same:
                 keys.add(prefix + branch[1])
@@ -97,7 +98,7 @@ def _read_repo(repo, targets, matches, rows):
         cursor = after
 
 
-def collect(repos, targets):
+def collect(repos, targets, namespaces=None):
     targets = set(targets)
     if not all(re.fullmatch(KEY, k) for k in targets):
         raise ValueError("잘못된 이슈 키")
@@ -105,7 +106,7 @@ def collect(repos, targets):
     for repo in dict.fromkeys(repos):
         if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
             raise ValueError("잘못된 저장소")
-        _read_repo(repo, targets, matches, rows)
+        _read_repo(repo, targets, matches, rows, (namespaces or {}).get(repo))
     if set(rows) != targets:
         raise ValueError("조회하지 못한 이슈 " + str(targets.difference(rows)))
     for key, found in matches.items():

@@ -26,9 +26,9 @@ class GitHubRead(TestCase):
             return [[{"repository_url": "https://api.github.com/repos/org/iac", "number": 2}]]
         return [[], [self.issue]]
 
-    def read(self):
+    def read(self, namespaces=None):
         with patch("github_read._api", side_effect=self.api):
-            return collect(["org/be"], {"org/be#1"})["org/be#1"]
+            return collect(["org/be"], {"org/be#1"}, namespaces)["org/be#1"]
 
     def test_complete(self):
         row = self.read()
@@ -56,6 +56,15 @@ class GitHubRead(TestCase):
         self.assertFalse(self.read()["checks_ok"])
         self.pr["commits"]["nodes"][0]["commit"]["oid"] = "old"
         self.assertTrue(self.read()["hold"])
+
+    def test_namespace_matches_only_target_repository(self):
+        namespaces = {"org/be": "be", "org/iac": "iac"}
+        self.pr["headRefName"] = "feat/be-1"
+        self.assertTrue(self.read(namespaces)["checks_ok"])
+        self.pr["headRefName"] = "feat/iac-1"
+        self.assertEqual(self.read(namespaces)["pr"], "none")
+        self.pr["headRefName"] = "feat/1"
+        self.assertTrue(self.read(namespaces)["checks_ok"])
 
     def test_linked_and_fork(self):
         self.pr["headRepository"] = {"nameWithOwner": "fork/be"}

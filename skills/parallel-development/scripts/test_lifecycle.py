@@ -187,3 +187,27 @@ class LifecycleTests(TestCase):
         with patch("lifecycle.ao", return_value={"turns": [{"agentResponse": "REVIEWED ticket 42 "+HEAD+" /root/issue30_doc_review"}]}):
             self.assertTrue(receipt("s", "ticket", 42, HEAD))
             self.assertFalse(receipt("s", "ticket", 43, HEAD))
+
+    def test_native_supervision_does_not_send_followup_or_pause(self):
+        self.result["ci"] = "failed"
+        self.rules["parked"] = self.rules.pop("claim")
+        with patch("lifecycle.can_park", return_value=True), patch("lifecycle.pause_worker") as pause, patch("lifecycle.ao") as send:
+            reconcile_workers(self.rows, self.policy, self.active, digest, 4, self.save, native=True, pause=True)
+        self.assertEqual(self.rules["claim"], "s")
+        self.assertNotIn("parked", self.rules)
+        pause.assert_not_called()
+        send.assert_not_called()
+
+    def test_native_supervision_reclaims_reactivated_slot(self):
+        self.rules["parked"] = self.rules.pop("claim")
+        self.active["s"]["activity"] = "active"
+        with patch("lifecycle.can_park", return_value=False):
+            reconcile_workers(self.rows, self.policy, self.active, digest, 4, self.save, native=True)
+        self.assertEqual(self.rules["claim"], "s")
+        self.assertNotIn("parked", self.rules)
+
+    def test_native_supervision_keeps_unseen_legacy_reservation(self):
+        self.rules["parked"] = self.rules.pop("claim")
+        reconcile_workers(self.rows, self.policy, {}, digest, 4, self.save, native=True)
+        self.assertEqual(self.rules["claim"], "s")
+        self.assertNotIn("parked", self.rules)

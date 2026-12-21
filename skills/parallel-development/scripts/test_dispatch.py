@@ -207,3 +207,43 @@ class Dispatch(TestCase):
         with patch("dispatch.ao", return_value={"session": {"id": "s", "provisionState": "ready"}}) as cli:
             spawn(self.a, rules, "sha")
         self.assertIn("후속 수정 미승인", cli.call_args.args[-1])
+
+    def test_workspace_spawn_uses_qualified_issue_and_namespaced_branch(self):
+        rules = self.policy[self.a]
+        rules["launch"].update(project="unified", namespace="be")
+        with patch("dispatch.ao", return_value={"session": {"id": "s", "provisionState": "ready"}}) as cli:
+            spawn(self.a, rules, "sha")
+        args = cli.call_args.args
+        self.assertEqual(args[args.index("--issue")+1], self.a)
+        self.assertEqual(args[args.index("--branch")+1], "feat/be-7")
+        self.assertNotIn("--base", args)
+        self.assertIn("backend/AGENTS.md", args[-1])
+
+    def test_workspace_preflight_exact_target_and_global_branch_collision(self):
+        rules = self.policy[self.a]
+        rules["launch"].update(project="unified", namespace="be")
+        backend_url = "https://github.com/org/backend.git"
+        infra_url = "https://github.com/org/infra.git"
+        info = {"id": "unified", "kind": "workspace", "path": "/root",
+                "workspaceRepos": [{"name":"backend","repo":backend_url,"sourcePath":"/backend"},
+                                   {"name":"infra","repo":infra_url,"sourcePath":"/infra"}]}
+        def git(command, **kwargs):
+            path = command[2]
+            args = command[3:]
+            if args[:2] == ["remote","get-url"]:
+                return backend_url
+            if args[0] == "for-each-ref":
+                return "refs/heads/feat/be-7" if path == "/infra" and collision else ""
+            if args[0] == "ls-remote":
+                return "sha refs/heads/develop"
+            if args[0] == "symbolic-ref":
+                return "refs/remotes/origin/develop"
+            if args[0] == "rev-parse":
+                return "sha"
+            raise AssertionError(command)
+        collision = False
+        with patch("dispatch.ao", return_value={"project": info}), patch("dispatch.subprocess.check_output", side_effect=git):
+            self.assertEqual(preflight(self.a, rules), "sha")
+            collision = True
+            with self.assertRaisesRegex(ValueError, "공통 브랜치 충돌"):
+                preflight(self.a, rules)

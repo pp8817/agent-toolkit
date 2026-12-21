@@ -64,12 +64,19 @@ def check_attention(key, rules, session, row):
     print("총괄 확인 필요", key, sid, "AO 채팅 또는 승인 대기", flush=True)
 
 
-def reconcile_workers(rows, policy, active, digest, limit, save, *, followup=True, required_ci=None, eligible=None, pause=False):
+def reconcile_workers(rows, policy, active, digest, limit, save, *, followup=True, required_ci=None, eligible=None, pause=False, native=False):
     """Board 세션을 유지하고 실행 중 또는 자동 반응 가능한 작업만 슬롯에 포함한다."""
     if type(limit) is not int or not 0 <= limit <= 4:
         raise ValueError("동시 실행 상한은 0부터 4까지")
     if not any(r.get("run") for r in policy.values()):
         return
+    if native:
+        # 자동 재개될 수 있는 기존 세션의 슬롯을 먼저 확보한다. 다른 프로젝트에서 보이지 않는 예약도 보존한다.
+        for rules in policy.values():
+            sid = rules.get("parked")
+            if sid:
+                rules["claim"] = rules.pop("parked")
+        followup = pause = False
     check_workers(policy, active, can_park)
     for key, rules in policy.items():
         run = rules.get("run")
@@ -77,16 +84,25 @@ def reconcile_workers(rows, policy, active, digest, limit, save, *, followup=Tru
         if not run or not sid or rules.get("pending"):
             continue
         row = rows[key]
-        check_attention(key, rules, active.get(sid), row)
+        if not native:
+            check_attention(key, rules, active.get(sid), row)
         _, _, _, base, branch = route(key, rules)
         if row["pr"] in ("closed", "merged"):
             if (row["pr"] == "merged" and not row["hold"] and row.get("base") == base
                     and row.get("branch") == branch and (rules.get("claim") or rules.get("parked"))
-                    and sid not in active and archived(key, rules, sid, row["number"])):
-                rules.pop("claim", None)
-                rules.pop("parked", None)
-                if rules.get("hold") == "PR이 열린 상태에서 AO 세션이 사라짐. Board와 세션 상태 재확인 필요":
-                    rules.pop("hold")
+                    and sid not in active):
+                try:
+                    confirmed = archived(key, rules, sid, row["number"])
+                except RuntimeError:
+                    if not native or rules["launch"].get("namespace"):
+                        raise
+                    print("기존 프로젝트 아카이브 확인 필요", key, sid, flush=True)
+                    continue
+                if confirmed:
+                    rules.pop("claim", None)
+                    rules.pop("parked", None)
+                    if rules.get("hold") == "PR이 열린 상태에서 AO 세션이 사라짐. Board와 세션 상태 재확인 필요":
+                        rules.pop("hold")
             continue
         if run["approval"] != digest(row | {"head": ""}, rules):
             rules["hold"] = "승인된 작업 범위 변경"
@@ -98,6 +114,9 @@ def reconcile_workers(rows, policy, active, digest, limit, save, *, followup=Tru
             continue
         session = active.get(sid)
         if session is None:
+            if native and not rules["launch"].get("namespace"):
+                # 다른 프로젝트에서 유지 중인 기존 PR은 통합 총괄의 세션 조회 범위 밖일 수 있다.
+                continue
             if rules.get("claim") or rules.get("parked"):
                 rules.setdefault("hold", "PR이 열린 상태에서 AO 세션이 사라짐. Board와 세션 상태 재확인 필요")
             continue
@@ -111,7 +130,7 @@ def reconcile_workers(rows, policy, active, digest, limit, save, *, followup=Tru
                     run.get("review_ticket") == run["ticket"] and run.get("review_number") == number) or receipt(sid, run["ticket"], number, head)
         actionable = (result["ci"] == "failed" or bool(result["threads"]) or
                       result["changes_requested"] or row.get("unresolved_threads", False))
-        if run.get("resume_needs_check"):
+        if run.get("resume_needs_check") and not native:
             if not followup:
                 continue
             if not actionable:
@@ -187,7 +206,7 @@ def reconcile_workers(rows, policy, active, digest, limit, save, *, followup=Tru
             row["checks_ok"] = result["ci"] == "passed"
         if result["threads"] or result["changes_requested"]:
             row["review_clear"] = False
-        if rules.get("claim") and not rules.get("hold"):
+        if not native and rules.get("claim") and not rules.get("hold"):
             safe = can_park(sid)
             # Watch가 후속 검토를 책임지는 승인된 작업에서만 런타임을 잠시 멈춘다.
             if (not safe and pause and run.get("board_pause") is True

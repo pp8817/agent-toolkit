@@ -102,9 +102,16 @@ def dispatch(path, config, rows):
         if not plan[key]["dispatch"]:
             continue
         rules = policy[key]
+        if config.get("native_supervision"):
+            workspace = config["workspace"]
+            repo = key.split("#")[0]
+            if (rules["launch"]["project"] != workspace["project"]
+                    or rules["launch"].get("namespace") != workspace["namespaces"].get(repo)
+                    or repo not in workspace["namespaces"]):
+                raise ValueError(f"{key} 통합 Workspace 배정 설정 불일치")
         sha = preflight(key, rules)
         # 대기 중 이슈 수정이나 새 PR이 생겼다면 이전 승인으로 실행하지 않는다.
-        current = collect([key.split("#")[0]], [key])[key]
+        current = collect([key.split("#")[0]], [key], config.get("workspace", {}).get("namespaces"))[key]
         if (current["pr"] != "none" or current["hold"] or current["closed"]
                 or rules["approval"] != digest(current, rules)):
             raise ValueError(f"{key} 실행 직전 이슈 또는 PR 변경. 다시 계획하세요.")
@@ -152,11 +159,13 @@ def watch(path, sync, interval, duration):
             with path.with_suffix(".lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 config = json.loads(path.read_text())
+                if config.get("native_supervision"):
+                    raise ValueError("네이티브 AO 총괄은 이벤트별 --dispatch --sync를 사용하세요.")
                 policy = config["items"]
                 if not any(r.get("approval") or r.get("run") and
                            (r.get("claim") or r.get("parked")) for r in policy.values()):
                     break
-                rows = collect(config["repos"], policy)
+                rows = collect(config["repos"], policy, config.get("workspace", {}).get("namespaces"))
                 reconcile_workers(rows, policy, workers(), digest, config["limit"], lambda: save(path, config), required_ci=config.get("required_ci"),
                                   eligible=feedback_eligible(rows, policy, config["limit"]),
                                   pause=config.get("board_pause") is True)
@@ -225,7 +234,7 @@ def main():
         if not policy or not all(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]*/[A-Za-z0-9_][A-Za-z0-9._-]*#[1-9][0-9]*", k) for k in policy):
             raise ValueError("이슈 키 확인 필요")
         limit = config["limit"]
-        rows = collect(config["repos"], policy)
+        rows = collect(config["repos"], policy, config.get("workspace", {}).get("namespaces"))
         if args.preflight:
             check_workers(policy, workers())
             for key in args.preflight:
@@ -234,7 +243,8 @@ def main():
         if args.dispatch or args.sync and any(r.get("run") for r in policy.values()):
             try:
                 reconcile_workers(rows, policy, workers(), digest, config["limit"], lambda: save(path, config), followup=args.dispatch, required_ci=config.get("required_ci"),
-                                  eligible=feedback_eligible(rows, policy, config["limit"]))
+                                  eligible=feedback_eligible(rows, policy, config["limit"]),
+                                  native=config.get("native_supervision") is True)
                 save(path, config)
                 if args.dispatch:
                     dispatch(path, config, rows)
@@ -243,7 +253,7 @@ def main():
                     raise
                 dispatch_error = error
                 policy = json.loads(path.read_text())["items"]
-                rows = collect(config["repos"], policy)
+                rows = collect(config["repos"], policy, config.get("workspace", {}).get("namespaces"))
         key = args.failed or args.release
         if key and rows[key]["pr"] in ("open", "draft"):
             raise ValueError("열린 PR의 AO 세션과 예약을 유지하세요. --sync로 대기 전환 여부를 확인합니다.")
