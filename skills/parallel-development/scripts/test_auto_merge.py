@@ -32,7 +32,7 @@ class AutoMergeTests(TestCase):
         self.save = Mock()
         self.command = self.enterContext(patch('auto_merge.command'))
         self.snapshot = self.enterContext(patch('auto_merge.snapshot', side_effect=lambda *a: self.pr.copy()))
-        self.enterContext(patch('auto_merge.collect', side_effect=lambda *a: deepcopy(self.rows)))
+        self.collect = self.enterContext(patch('auto_merge.collect', side_effect=lambda *a: deepcopy(self.rows)))
         self.enterContext(patch('auto_merge.workers', return_value={}))
         self.enterContext(patch('auto_merge.check_workers'))
         self.assigned = self.enterContext(patch('auto_merge.assigned', return_value=True))
@@ -78,6 +78,107 @@ class AutoMergeTests(TestCase):
         self.pr['draft'] = False
         self.run_cycle()
         self.assertEqual(self.command.call_count, 1)
+
+    def draft_opt_out(self):
+        self.config["require_coderabbit"] = False
+        self.row.update(pr="draft", review_clear=False, review_decision="REVIEW_REQUIRED")
+        self.pr["draft"] = True
+        self.result["rabbit"] = "pending"
+
+    def remote_ready(self):
+        self.row.update(pr="open", review_clear=True, review_decision="APPROVED")
+        self.pr.update(draft=False, merge_state="unstable")
+
+    def test_opt_out_ready_and_merge_in_same_cycle(self):
+        self.draft_opt_out()
+        def action(*args):
+            if args[:2] == ("pr", "ready"):
+                self.assertEqual(self.rules["ready_attempt"], {"number": 42, "head": HEAD})
+                self.remote_ready()
+            else:
+                self.assertEqual(self.rules["merge_attempt"]["head"], HEAD)
+                self.pr.update(self.final)
+        self.command.side_effect = action
+        self.assertTrue(self.run_cycle())
+        self.assertEqual([call.args[:2] for call in self.command.call_args_list], [("pr", "ready"), ("pr", "merge")])
+        self.assertEqual(self.collect.call_count, 3)  # ready 직전, 직후, merge 직전
+        self.assertEqual(self.target.call_count, 4)  # 각 변경 전 CI 재검증
+
+    def test_opt_out_revalidates_after_ready_and_defers_on_change(self):
+        for case in ("head", "base_ci", "review", "ci", "protection", "not_visible", "scope"):
+            with self.subTest(case=case):
+                self.setUp_draft_case()
+                def ready(*args):
+                    if args[:2] != ("pr", "ready"):
+                        self.fail("검증되지 않은 병합")
+                    self.remote_ready()
+                    if case == "head":
+                        self.row["head"] = self.pr["head"] = "d"*40
+                    elif case == "base_ci":
+                        self.pr["base_sha"] = "d"*40
+                        self.target.return_value = "pending"
+                    elif case == "review":
+                        self.row.update(review_clear=False, review_decision="REVIEW_REQUIRED")
+                    elif case == "ci":
+                        self.result["ci"] = "failed"
+                    elif case == "protection":
+                        self.pr["merge_state"] = "blocked"
+                    elif case == "not_visible":
+                        self.row["pr"] = "draft"
+                    else:
+                        self.row["body"] = "changed"
+                self.command.side_effect = ready
+                self.assertTrue(self.run_cycle())
+                self.command.assert_called_once_with("pr", "ready", "42", "--repo", "org/backend")
+                self.assertNotIn("merge_attempt", self.rules)
+
+    def setUp_draft_case(self):
+        self.row.update(head=HEAD, body="scope")
+        self.pr.update(head=HEAD, base_sha=BASE, state="open", merged=False, merge_state="clean")
+        self.result["ci"] = "passed"
+        self.target.return_value = "head"
+        self.rules.pop("ready_attempt", None)
+        self.command.reset_mock()
+        self.draft_opt_out()
+
+    def test_opt_out_can_merge_new_base_after_ready_if_fresh_target_passes(self):
+        self.draft_opt_out()
+        updated_base = "d"*40
+        def action(*args):
+            if args[:2] == ("pr", "ready"):
+                self.remote_ready()
+                self.pr["base_sha"] = updated_base
+                self.target.return_value = "passed"
+                self.api.side_effect = lambda path: [] if "/rules/" in path else {"parents": [{"sha": updated_base}, {"sha": HEAD}], "tree": {"sha": MERGE}}
+            else:
+                self.pr.update(state="closed", merged=True)
+        self.command.side_effect = action
+        self.assertTrue(self.run_cycle())
+        self.assertEqual(self.command.call_count, 2)
+        self.assertEqual(self.rules["merge_attempt"]["base_sha"], updated_base)
+        self.assertEqual(self.rules["merge_attempt"]["ci_sha"], MERGE)
+
+    def test_ready_response_lost_then_remote_open_does_not_repeat_ready(self):
+        self.draft_opt_out()
+        def lost(*args):
+            self.remote_ready()
+            raise subprocess.CalledProcessError(1, "gh")
+        self.command.side_effect = lost
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.run_cycle()
+        self.assertIn("ready_attempt", self.rules)
+        self.command.side_effect = lambda *a: self.pr.update(self.final)
+        self.assertTrue(self.run_cycle())
+        self.assertEqual([call.args[:2] for call in self.command.call_args_list], [("pr", "ready"), ("pr", "merge")])
+
+    def test_no_full_candidate_reload_until_mutation_is_possible(self):
+        self.result["ci"] = "pending"
+        self.run_cycle()
+        self.collect.assert_not_called()
+        self.result["ci"] = "passed"
+        self.command.side_effect = lambda *a: self.pr.update(self.final)
+        self.run_cycle()
+        self.collect.assert_called_once()
 
     def test_latest_test_merge_only_ci(self):
         self.result.update(ci='pending', ci_pending=False)

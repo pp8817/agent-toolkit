@@ -167,3 +167,96 @@ class MergeTickRecovery(TestCase):
                                 self.assertEqual(bool(lifecycle.call_args.kwargs["merge_keys"]), setting is False)
                             else:
                                 self.assertEqual(merge.call_args.args[0].get("require_coderabbit"), setting)
+
+
+    def test_unchanged_tick_reuses_inventory_and_raw_rows_for_merge(self):
+        key = "org/backend#7"
+        row = dict(key=key, title="test", body="scope", requires=[], closed=False, pr="open", head="a"*40,
+                   hold=False, checks_ok=False, labels=["agent:merge-ready"], base="develop", branch="feat/7", number=42,
+                   review_clear=True)
+        rules = dict(scope="scope", resources=["schema"], parked="s", run=dict(session="s"),
+                     launch=dict(project="backend", base="develop", type="feat", publish="draft"))
+        rules["reviewed"] = digest(row, rules)
+        config = dict(repos=["org/backend"], limit=4, items={key: rules}, project={"number": 1})
+        inventory = {key: dict(number=7, state="open"), "org/backend#99": dict(number=99, state="closed")}
+        def collect(*args, issue_inventory=None):
+            issue_inventory.update(inventory)
+            return {key: row.copy()}
+        def lifecycle(rows, *args, **kwargs):
+            rows[key].update(checks_ok=True, feedback_ok=True, worker_idle=True)
+        from coordinator import save
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "policy.json"
+            save(path, config)
+            with patch("sys.argv", ["test", str(path), "--tick"]), patch("coordinator.collect", side_effect=collect) as read, \
+                 patch("coordinator.workers", return_value={}), patch("coordinator.reconcile_workers", side_effect=lifecycle), \
+                 patch("coordinator.merge_cycle", return_value=False) as merge, patch("coordinator.labels") as labels, \
+                 patch("coordinator.reconcile") as project, patch("coordinator.dispatch"):
+                main()
+                self.assertEqual(read.call_count, 1)
+                self.assertEqual(merge.call_args.args[1], {key: row})
+                labels.assert_not_called()
+                project.assert_called_once_with(config, issues=inventory)
+
+
+    def test_refresh_inside_merge_replaces_inventory_without_new_full_read(self):
+        key = "org/backend#7"
+        row = dict(key=key, title="test", body="scope", requires=[], closed=False, pr="open", head="a"*40,
+                   hold=False, checks_ok=False, labels=["agent:review"], base="develop", branch="feat/7", number=42,
+                   review_clear=True)
+        rules = dict(scope="scope", resources=["schema"], parked="s", run=dict(session="s"),
+                     launch=dict(project="backend", base="develop", type="feat", publish="draft"))
+        config = dict(repos=["org/backend"], limit=4, items={key: rules}, project={"number": 1})
+        initial = {key: dict(number=7, state="open")}
+        newest = initial | {"org/backend#99": dict(number=99, state="closed")}
+        inventories = iter((initial, newest))
+        def collect(*args, issue_inventory=None):
+            issue_inventory.clear()
+            issue_inventory.update(next(inventories))
+            return {key: row.copy()}
+        def merge(*args, refresh):
+            refresh()
+            return False
+        from coordinator import save
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "policy.json"
+            save(path, config)
+            with patch("sys.argv", ["test", str(path), "--tick"]), patch("coordinator.collect", side_effect=collect) as read, \
+                 patch("coordinator.workers", return_value={}), patch("coordinator.reconcile_workers"), \
+                 patch("coordinator.merge_cycle", side_effect=merge), patch("coordinator.labels") as labels, \
+                 patch("coordinator.reconcile") as project, patch("coordinator.dispatch"):
+                main()
+                self.assertEqual(read.call_count, 2)
+                labels.assert_not_called()
+                project.assert_called_once_with(config, issues=newest)
+
+    def test_merge_invalidates_prior_ci_in_same_repository_only(self):
+        keys = ("org/backend#7", "org/backend#8", "org/infra#9")
+        rows, policy = {}, {}
+        for key in keys:
+            number = int(key.split("#")[1])
+            rows[key] = dict(key=key, title="test", body="scope", requires=[], closed=False, pr="open", head="a"*40,
+                             hold=False, checks_ok=False, labels=["agent:merge-ready"], base="develop",
+                             branch=f"feat/{number}", number=number, review_clear=True)
+            rules = policy[key] = dict(scope="scope", resources=[key], parked=key, run=dict(session=key),
+                                       launch=dict(project="product", base="develop", type="feat", publish="draft"))
+            rules["reviewed"] = digest(rows[key], rules)
+        config = dict(repos=["org/backend", "org/infra"], limit=4, items=policy)
+        from copy import deepcopy
+        from coordinator import save
+        def lifecycle(checked, *args, **kwargs):
+            for row in checked.values():
+                row.update(checks_ok=True, feedback_ok=True, worker_idle=True)
+        def merge(config, *args, **kwargs):
+            config["items"][keys[0]]["merge_attempt"] = dict(head="a"*40)
+            rows[keys[0]]["pr"] = "merged"
+            return True
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "policy.json"
+            save(path, config)
+            with patch("sys.argv", ["test", str(path), "--tick"]), patch("coordinator.collect", side_effect=lambda *a, **kw: deepcopy(rows)), \
+                 patch("coordinator.workers", return_value={}), patch("coordinator.reconcile_workers", side_effect=lifecycle), \
+                 patch("coordinator.merge_cycle", side_effect=merge), patch("coordinator.labels") as labels:
+                main()
+                self.assertIn((keys[1], ["agent:merge-ready"], "review"), [call.args for call in labels.call_args_list])
+                self.assertNotIn(keys[2], [call.args[0] for call in labels.call_args_list])

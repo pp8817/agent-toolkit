@@ -74,5 +74,71 @@ class GitHubRead(TestCase):
         self.assertTrue(self.read()["hold"])
 
 
+    def test_inventory_includes_non_policy_and_repository_without_targets(self):
+        extra = dict(number=2, state="closed", labels=[])
+        pull = dict(number=3, pull_request={})
+        calls = []
+
+        def api(*args):
+            calls.append(args)
+            if args[0] == "graphql" and "name=iac" in args:
+                return {"data": {"repository": {
+                    "defaultBranchRef": {"name": "main"},
+                    "pullRequests": {"nodes": [], "pageInfo": {"hasNextPage": False}}}}}
+            if args[-1].startswith("repos/org/be/issues?"):
+                return [[self.issue, extra, pull]]
+            if args[-1].startswith("repos/org/iac/issues?"):
+                return [[dict(number=1, state="open", labels=[])]]
+            return self.api(*args)
+
+        inventory = {"stale/repo#1": {}}
+        with patch("github_read._api", side_effect=api):
+            rows = collect(["org/be", "org/iac"], {"org/be#1"}, issue_inventory=inventory)
+        self.assertEqual(set(rows), {"org/be#1"})
+        self.assertEqual(set(inventory), {"org/be#1", "org/be#2", "org/iac#1"})
+        self.assertEqual(inventory["org/be#2"], extra)
+        self.assertEqual(sum("/issues?state=all" in args[-1] for args in calls), 2)
+        self.assertEqual(sum("/dependencies/blocked_by" in args[-1] for args in calls), 1)
+
+    def test_inventory_58_policy_rows_and_84_issues_share_two_repository_reads(self):
+        repos = ["org/be", "org/iac"]
+        targets = {f"{repo}#{n}" for repo in repos for n in range(1, 30)}
+        inventory = {}
+
+        def api(*args):
+            if args[0] == "graphql":
+                data = dict(defaultBranchRef={"name": "main"},
+                            pullRequests={"nodes": [], "pageInfo": {"hasNextPage": False}})
+                data.update({f"i{n}": {"parent": None, "subIssues": {"totalCount": 0}} for n in range(1, 30)})
+                return {"data": {"repository": data}}
+            repo = next(repo for repo in repos if args[-1].startswith(f"repos/{repo}/issues?"))
+            return [[dict(number=n, title="test", body="", state="open", labels=[],
+                          node_id=f"{repo}-{n}", repository_url=f"https://api.github.com/repos/{repo}",
+                          issue_dependencies_summary={"total_blocked_by": 0}) for n in range(1, 43)]]
+
+        with patch("github_read._api", side_effect=api) as calls:
+            self.assertEqual(len(collect(repos, targets, issue_inventory=inventory)), 58)
+        self.assertEqual(len(inventory), 84)
+        self.assertEqual(calls.call_count, 4)
+        self.assertEqual(sum(call.args[0] == "graphql" for call in calls.call_args_list), 2)
+
+    def test_inventory_only_updated_after_successful_collection(self):
+        previous = {"old/repo#1": {"number": 1}}
+        inventory = previous.copy()
+        self.pr["closingIssuesReferences"]["totalCount"] = 1
+        with patch("github_read._api", side_effect=self.api):
+            with self.assertRaisesRegex(ValueError, "연결 이슈"):
+                collect(["org/be"], {"org/be#1"}, issue_inventory=inventory)
+        self.assertEqual(inventory, previous)
+
+    def test_inventory_rejects_duplicate_issue_rows(self):
+        inventory = {}
+        with patch("github_read._pages", return_value=[self.issue, self.issue]):
+            self.issue["issue_dependencies_summary"]["total_blocked_by"] = 0
+            with self.assertRaisesRegex(ValueError, "중복 이슈"):
+                collect(["org/be"], {"org/be#1"}, issue_inventory=inventory)
+        self.assertEqual(inventory, {})
+
+
 if __name__ == "__main__":
     main()

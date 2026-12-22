@@ -158,9 +158,28 @@ def desired(issue, current):
     return current if current and current != "Done" else "Todo"
 
 
-def reconcile(config, keys=None, dry_run=False):
+def reconcile(config, keys=None, dry_run=False, *, issues=None):
     project, repos = settings(config)
-    issues = read_issues(repos, keys)
+    reused = issues is not None
+    if issues is None:
+        issues = read_issues(repos, keys)
+    else:
+        # 정책 조회의 전체 이슈 목록을 쓰더라도 Project 변경 전에 출처와 범위를 검증한다.
+        if not isinstance(issues, dict):
+            raise ValueError("재사용 이슈 목록을 확인하세요.")
+        seen = set()
+        for key, issue in issues.items():
+            if (not isinstance(key, str) or not re.fullmatch(KEY, key) or key.split("#")[0] not in repos
+                    or not isinstance(issue, dict) or issue_key(key.split("#")[0], issue) != key
+                    or not isinstance(issue["node_id"], str) or issue["node_id"] in seen
+                    or not isinstance(issue.get("labels"), list) or not all(
+                        isinstance(label, dict) and isinstance(label.get("name"), str) for label in issue["labels"])):
+                raise ValueError("재사용 이슈 목록의 저장소와 식별자를 확인하세요.")
+            seen.add(issue["node_id"])
+        if keys:
+            if not set(keys) <= issues.keys():
+                raise ValueError("요청한 이슈가 재사용 목록에 없습니다.")
+            issues = {key: issues[key] for key in dict.fromkeys(keys)}
     (project_id, field, options), items = read_project(project, repos)
     added = updated = archived = 0
     expected, failures = {}, []
@@ -173,8 +192,18 @@ def reconcile(config, keys=None, dry_run=False):
         try:
             target = desired(issue, status(item))
         except ValueError:
-            failures.append(key)
             target = None
+        if reused and not dry_run and (not item or target is None or status(item) != target):
+            # 변경이 필요한 이슈만 직전에 새로 읽어 오래된 목록으로 상태를 쓰지 않는다.
+            issue = read_issues(repos, [key])[key]
+            if issue["node_id"] != issue_id:
+                raise ValueError(f"{key} 이슈 식별자가 변경됐습니다.")
+            try:
+                target = desired(issue, status(item))
+            except ValueError:
+                target = None
+        if target is None:
+            failures.append(key)
         if not item:
             print(key, "Project 추가", target or "상태 확인 필요", flush=True)
             added += 1

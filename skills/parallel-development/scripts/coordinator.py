@@ -248,7 +248,17 @@ def main():
                                  or (merge_enabled(config, r) and r.get("merge_attempt") and not r["merge_attempt"].get("synced"))
                                  for r in policy.values()):
             return
-        rows = collect(config["repos"], policy, config.get("workspace", {}).get("namespaces"))
+        inventory = {} if args.sync and config.get("project") is not None else None
+        latest_raw = None
+
+        def read_rows():
+            nonlocal latest_raw
+            options = {"issue_inventory": inventory} if inventory is not None else {}
+            collected = collect(config["repos"], policy, config.get("workspace", {}).get("namespaces"), **options)
+            latest_raw = {key: row.copy() for key, row in collected.items()}
+            return collected
+
+        rows = read_rows()
         if args.preflight:
             check_workers(policy, workers(policy, config.get("workspace", {}).get("project")))
             for key in args.preflight:
@@ -256,6 +266,7 @@ def main():
         dispatch_error = None
         if args.dispatch or args.sync and any(r.get("run") for r in policy.values()):
             try:
+                raw_rows = latest_raw
                 reconcile_workers(rows, policy, workers(policy, config.get("workspace", {}).get("project")), digest, config["limit"], lambda: save(path, config), followup=args.dispatch, required_ci=config.get("required_ci"),
                                   eligible=feedback_eligible(rows, policy, config["limit"]),
                                   native=config.get("native_supervision") is True,
@@ -265,10 +276,17 @@ def main():
                                   require_coderabbit=config.get("require_coderabbit") is not False)
                 save(path, config)
                 if args.dispatch:
-                    changed = merge_cycle(config, rows, digest, assemble, lambda: save(path, config))
+                    previous_attempts = {key: r.get("merge_attempt") for key, r in policy.items()}
+                    changed = merge_cycle(config, raw_rows, digest, assemble, lambda: save(path, config), refresh=read_rows)
                     if changed:
-                        rows = collect(config["repos"], policy, config.get("workspace", {}).get("namespaces"))
-                    else:
+                        read_rows()
+                    # 병합된 저장소는 base와 시험 병합 CI가 달라질 수 있으므로 이전 판정을 재사용하지 않는다.
+                    merged_repos = {key.split("#")[0] for key, r in policy.items()
+                                    if r.get("merge_attempt") is not previous_attempts[key]
+                                    or (raw_rows[key]["pr"] != "merged" and latest_raw[key]["pr"] == "merged")}
+                    rows = {key: rows[key] if raw_rows[key] == row and key.split("#")[0] not in merged_repos else row
+                            for key, row in latest_raw.items()}
+                    if not changed:
                         dispatch(path, config, rows)
             except Exception as error:
                 if not args.sync:
@@ -276,7 +294,7 @@ def main():
                 dispatch_error = error
                 config = json.loads(path.read_text())
                 policy = config["items"]
-                rows = collect(config["repos"], policy, config.get("workspace", {}).get("namespaces"))
+                rows = read_rows()
         key = args.failed or args.release
         if key and rows[key]["pr"] in ("open", "draft"):
             raise ValueError("열린 PR의 AO 세션과 예약을 유지하세요. --sync로 대기 전환 여부를 확인합니다.")
@@ -304,13 +322,19 @@ def main():
             entry.pop("approval", None)
             save(path, config)
         result = evaluate(assemble(rows, policy), limit)
+        label_changed = False
         for key, outcome in result.items():
             if not args.tick:
                 print(key, outcome["state"], outcome["reason"], digest(rows[key], policy[key]), rows[key]["head"], flush=True)
-            if args.sync:
+            if args.sync and set(rows[key]["labels"]) & LABELS != {"agent:"+outcome["state"]}:
                 labels(key, rows[key]["labels"], outcome["state"])
+                label_changed = True
         if args.sync and config.get("project") is not None:
-            reconcile(config)
+            if inventory and not label_changed:
+                reconcile(config, issues=inventory)
+            else:
+                # 라벨 변경 뒤에는 최신 이슈 상태를 다시 확인하는 기존 동기화 경로를 사용한다.
+                reconcile(config)
         if args.sync:
             for rules in policy.values():
                 event = rules.get("merge_attempt", {})

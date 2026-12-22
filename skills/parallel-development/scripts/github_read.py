@@ -30,14 +30,20 @@ def _key(node):
     return node["repository"]["nameWithOwner"] + "#" + str(node["number"])
 
 
-def _read_repo(repo, targets, matches, rows, namespace=None):
+def _read_repo(repo, targets, matches, rows, namespace=None, inventory=None):
     owner, name = repo.split("/")
     prefix = repo + "#"
     wanted = {key for key in targets if key.startswith(prefix)}
-    if wanted:
+    if wanted or inventory is not None:
         for issue in _pages(f"repos/{repo}/issues?state=all&per_page=100"):
+            if "pull_request" in issue:
+                continue
             key = prefix + str(issue["number"])
-            if key not in wanted or "pull_request" in issue:
+            if inventory is not None:
+                if key in inventory:
+                    raise ValueError("중복 이슈 목록. 다시 조회하세요.")
+                inventory[key] = issue
+            if key not in wanted:
                 continue
             count = issue.get("issue_dependencies_summary", {}).get("total_blocked_by")
             blockers = [] if count == 0 else _pages(
@@ -98,15 +104,18 @@ def _read_repo(repo, targets, matches, rows, namespace=None):
         cursor = after
 
 
-def collect(repos, targets, namespaces=None):
+def collect(repos, targets, namespaces=None, *, issue_inventory=None):
+    if issue_inventory is not None and not isinstance(issue_inventory, dict):
+        raise ValueError("이슈 목록의 자료형을 확인하세요.")
     targets = set(targets)
     if not all(re.fullmatch(KEY, k) for k in targets):
         raise ValueError("잘못된 이슈 키")
     rows, matches = {}, {key: [] for key in targets}
+    inventory = {} if issue_inventory is not None else None
     for repo in dict.fromkeys(repos):
         if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
             raise ValueError("잘못된 저장소")
-        _read_repo(repo, targets, matches, rows, (namespaces or {}).get(repo))
+        _read_repo(repo, targets, matches, rows, (namespaces or {}).get(repo), inventory)
     if set(rows) != targets:
         raise ValueError("조회하지 못한 이슈 " + str(targets.difference(rows)))
     for key, found in matches.items():
@@ -133,4 +142,8 @@ def collect(repos, targets, namespaces=None):
             row["checks_ok"] = bool(not row["hold"] and checks and checks["state"] == "SUCCESS")
         else:
             row["hold"] = True
+    if issue_inventory is not None:
+        # 전체 이슈, 선행 관계, PR 조회가 완료되어야 이번 목록을 공개한다.
+        issue_inventory.clear()
+        issue_inventory.update(inventory)
     return rows

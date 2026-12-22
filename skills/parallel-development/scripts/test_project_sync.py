@@ -150,3 +150,73 @@ class Reconcile(TestCase):
                 patch("project_sync.graphql", return_value={"updateProjectV2ItemFieldValue": {"projectV2Item": after}}):
             with self.assertRaisesRegex(ValueError, "재확인"):
                 reconcile(CONFIG)
+
+
+    def test_reuse_inventory_preserves_drift_and_non_policy_issues(self):
+        tracked = issue("agent:working")
+        non_policy = issue(number=8, state="closed")
+        archived = issue(number=9, state="closed")
+        same = issue(number=10, repo="team/infra")
+        inventory = {"team/backend#7": tracked, "team/backend#8": non_policy,
+                     "team/backend#9": archived, "team/infra#10": same}
+        existing = [item(tracked, "Todo"), item(archived, "Todo", archived=True), item(same, "In Progress")]
+        after = [item(tracked, "In Progress"), item(non_policy, "Done"), *existing[1:]]
+        responses = [{"updateProjectV2ItemFieldValue": {"projectV2Item": after[0]}},
+                     {"addProjectV2ItemById": {"item": item(non_policy, "Todo")}},
+                     {"updateProjectV2ItemFieldValue": {"projectV2Item": after[1]}}]
+        with patch("project_sync.read_issues", side_effect=lambda repos, keys: {key: inventory[key] for key in keys}) as read, \
+                patch("project_sync.read_project", side_effect=[snapshot(existing), snapshot(after)]) as projects, \
+                patch("project_sync.graphql", side_effect=responses) as api:
+            reconcile(CONFIG, issues=inventory)
+            self.assertEqual([call.args[1] for call in read.call_args_list], [["team/backend#7"], ["team/backend#8"]])
+            self.assertEqual(projects.call_count, 2)
+            self.assertEqual(api.call_count, 3)
+            self.assertEqual(api.call_args_list[1].kwargs["issue"], non_policy["node_id"])
+
+    def test_reuse_inventory_no_writes_for_unchanged_84_items(self):
+        rows = [issue("agent:ready", number=n) for n in range(1, 85)]
+        inventory = {f"team/backend#{row['number']}": row for row in rows}
+        with patch("project_sync.read_issues") as read, \
+                patch("project_sync.read_project", return_value=snapshot([item(row, "Todo") for row in rows])) as projects, \
+                patch("project_sync.graphql") as api:
+            reconcile(CONFIG, issues=inventory)
+            read.assert_not_called()
+            projects.assert_called_once()
+            api.assert_not_called()
+
+    def test_reuse_inventory_rejects_foreign_duplicate_and_missing_issue(self):
+        first, second = issue(), issue(number=8)
+        duplicate = dict(second, node_id=first["node_id"])
+        with patch("project_sync.read_issues") as read, patch("project_sync.read_project") as projects:
+            for invalid in ({"team/backend#7": issue(repo="other/backend")},
+                            {"team/backend#7": first, "team/backend#8": duplicate},
+                            {"team/backend#8": first}):
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    reconcile(CONFIG, issues=invalid)
+            with self.assertRaisesRegex(ValueError, "요청한 이슈"):
+                reconcile(CONFIG, ["team/backend#8"], issues={"team/backend#7": first})
+            read.assert_not_called()
+            projects.assert_not_called()
+
+
+    def test_reused_inventory_checks_changed_issue_before_project_write(self):
+        row = issue("agent:working")
+        current = issue("agent:ready")
+        with patch("project_sync.read_issues", return_value={"team/backend#7": current}) as read, \
+                patch("project_sync.read_project", return_value=snapshot([item(row, "Todo")])) as projects, \
+                patch("project_sync.graphql") as api:
+            reconcile(CONFIG, issues={"team/backend#7": row})
+            read.assert_called_once_with(CONFIG["repos"], ["team/backend#7"])
+            projects.assert_called_once()
+            api.assert_not_called()
+
+
+    def test_reused_conflicting_labels_are_rechecked_before_reporting_failure(self):
+        row = issue("agent:working", "agent:blocked")
+        current = issue("agent:ready")
+        with patch("project_sync.read_issues", return_value={"team/backend#7": current}) as read, \
+                patch("project_sync.read_project", return_value=snapshot([item(row, "Todo")])), \
+                patch("project_sync.graphql") as api:
+            reconcile(CONFIG, issues={"team/backend#7": row})
+            read.assert_called_once_with(CONFIG["repos"], ["team/backend#7"])
+            api.assert_not_called()
